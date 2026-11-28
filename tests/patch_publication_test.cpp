@@ -1371,6 +1371,80 @@ std::pair<dev_t, ino_t> linux_test_identity(const fs::path &path) {
   return {status.st_dev, status.st_ino};
 }
 
+struct EffectiveLabelOps : ControlledPatchOps {
+  std::function<std::optional<std::string>(const fs::path &)> effective_label;
+  std::optional<std::string> read_selinux_label(int, const fs::path &path) const override {
+    return effective_label(path);
+  }
+};
+
+TEST(PatchPublication, LinuxMoveComparesEffectiveLabelsIndependentlyOfListedAttributes) {
+  using Label = std::optional<std::string>;
+  const Label absent, first = "source_context", second = "other_context";
+  for (const auto &labels : std::vector<std::pair<Label, Label>>{
+           {first, first}, {first, second}, {absent, first}, {first, absent}, {absent, absent}}) {
+    const auto &source_label = labels.first, &stage_label = labels.second;
+    SCOPED_TRACE(::testing::Message()
+                 << source_label.value_or("absent") << " to " << stage_label.value_or("absent"));
+    TempDirectory dir;
+    NativeFileSystem files;
+    const auto src = dir.root / "source", dst = dir.root / "moved";
+    files.atomic_write(src, "original\n");
+    const auto original = linux_test_identity(src);
+    EffectiveLabelOps ops;
+    bool read_source = false, read_stage = false, published = false, retired = false;
+    // No labels are written into the file's xattr list. The reader models the kernel's
+    // effective security context, including a label present on just one of the two mounts.
+    ops.effective_label = [&](const fs::path &path) {
+      if (linux_test_identity(path) == original) {
+        read_source = true;
+        return source_label;
+      }
+      read_stage = true;
+      return stage_label;
+    };
+    ops.after_link = [&](const auto &path) { published |= path == dst; };
+    ops.after_retire = [&](const auto &path) { retired |= path == src; };
+    if (source_label == stage_label) {
+      ASSERT_NO_THROW(publish_native_patch({move_file(src, dst)}, Cancellation{}, ops));
+      EXPECT_TRUE(published);
+      EXPECT_TRUE(retired);
+      EXPECT_EQ(files.read(dst), "edited\n");
+    } else {
+      EXPECT_THROW(publish_native_patch({move_file(src, dst)}, Cancellation{}, ops), Error);
+      EXPECT_FALSE(published);
+      EXPECT_FALSE(retired);
+      EXPECT_FALSE(fs::exists(dst));
+      EXPECT_EQ(linux_test_identity(src), original);
+      EXPECT_EQ(files.read(src), "original\n");
+    }
+    EXPECT_TRUE(read_source);
+    EXPECT_TRUE(read_stage);
+  }
+}
+
+TEST(PatchPublication, LinuxAddRollbackPreservesAFileWhoseEffectiveLabelChanged) {
+  TempDirectory dir;
+  NativeFileSystem files;
+  const auto dst = dir.root / "added", late = dir.root / "late";
+  EffectiveLabelOps ops;
+  bool relabeled = false;
+  ops.effective_label = [&](const auto &path) {
+    return path == dst && relabeled ? "new_context" : "original_context";
+  };
+  ops.before = [&](const auto &operation, const auto &path) {
+    if (operation == "link" && path == late) {
+      relabeled = true;
+      throw Error("later injected failure");
+    }
+  };
+  const std::vector<PatchChange> changes{{{}, dst, {}, "edited\n"}, {{}, late, {}, "later\n"}};
+  EXPECT_THROW(publish_native_patch(changes, Cancellation{}, ops), IncompletePatchRollback);
+  EXPECT_TRUE(relabeled);
+  EXPECT_EQ(files.read(dst), "edited\n");
+  EXPECT_FALSE(fs::exists(late));
+}
+
 class LinuxPatchAttributes : public ::testing::Test {
 protected:
   TempDirectory dir;

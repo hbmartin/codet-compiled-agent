@@ -447,17 +447,22 @@ void preserve_linux_attributes(const fs::path &source, int source_fd, const fs::
     io_error("Restore staged attribute permissions on", staged);
 }
 
-std::optional<std::string> linux_acl(int fd, const fs::path &path) {
-  const auto size = ::fgetxattr(fd, access_acl, nullptr, 0);
+std::optional<std::string> linux_attribute(int fd, const fs::path &path, const char *name) {
+  const auto size = ::fgetxattr(fd, name, nullptr, 0);
   if (size < 0) {
     if (errno == ENODATA || errno == EOPNOTSUPP)
       return std::nullopt;
-    metadata_error("Inspect patch access ACL on", path, errno);
+    const int error = errno;
+    throw std::system_error(error, std::generic_category(),
+                            "Cannot inspect " + std::string(name) + " on " + path.string());
   }
   std::string value(static_cast<size_t>(size), '\0');
-  const auto got = ::fgetxattr(fd, access_acl, value.data(), value.size());
-  if (got != size)
-    metadata_error("Cannot read patch access ACL:", path, got < 0 ? errno : ERANGE);
+  const auto got = ::fgetxattr(fd, name, value.data(), value.size());
+  if (got != size) {
+    const int error = got < 0 ? errno : ERANGE;
+    throw std::system_error(error, std::generic_category(),
+                            "Cannot read " + std::string(name) + " on " + path.string());
+  }
   return value;
 }
 #endif
@@ -498,6 +503,13 @@ PatchMetadata read_metadata(const PatchFileOps &ops, const fs::path &path, int f
   cancel.check();
   PatchMetadata result;
   result.values.emplace("", metadata_part(policy, [&] { return ops.read_acl(fd, path); }));
+#ifdef __linux__
+  // On context mounts the kernel supplies an effective label that flistxattr can omit.
+  result.values.emplace(selinux_label, metadata_part(policy, [&] {
+                          const auto label = ops.read_selinux_label(fd, path);
+                          return label ? digest(*label) : std::string{};
+                        }));
+#endif
 #if defined(__APPLE__) || defined(__linux__)
   auto names = metadata_part(policy, [&] { return attr_names(fd, path); });
   if (!names) {
@@ -507,8 +519,8 @@ PatchMetadata read_metadata(const PatchFileOps &ops, const fs::path &path, int f
   for (const auto &name : *names) {
     cancel.check();
 #ifdef __linux__
-    if (name == access_acl)
-      continue; // The ACL has its own snapshot entry.
+    if (name == access_acl || name == selinux_label)
+      continue; // These have dedicated snapshot entries.
 #endif
     if (policy == MetadataRead::published && expected && !expected->values.count(name) &&
         application_attribute(name))
@@ -730,13 +742,18 @@ std::string PatchFileOps::read_acl(int fd, const fs::path &path) const {
 #ifdef __APPLE__
   return acl_text(fd, path);
 #elif defined(__linux__)
-  return linux_acl(fd, path).value_or(std::string{});
+  return linux_attribute(fd, path, access_acl).value_or(std::string{});
 #else
   (void)fd;
   (void)path;
   return {};
 #endif
 }
+#ifdef __linux__
+std::optional<std::string> PatchFileOps::read_selinux_label(int fd, const fs::path &path) const {
+  return linux_attribute(fd, path, selinux_label);
+}
+#endif
 void PatchFileOps::preserve_metadata(const fs::path &source, int source_fd, const fs::path &staged,
                                      int staged_fd, const Cancellation &cancel) const {
 #ifdef __APPLE__
@@ -764,8 +781,8 @@ void PatchFileOps::preserve_metadata(const fs::path &source, int source_fd, cons
 #elif defined(__linux__)
   cancel.check();
   preserve_linux_attributes(source, source_fd, staged, staged_fd, cancel);
-  const auto source_acl = linux_acl(source_fd, source);
-  const auto staged_acl = linux_acl(staged_fd, staged);
+  const auto source_acl = linux_attribute(source_fd, source, access_acl);
+  const auto staged_acl = linux_attribute(staged_fd, staged, access_acl);
   if (source_acl != staged_acl) {
     if (source_acl) {
       if (::fsetxattr(staged_fd, access_acl, source_acl->data(), source_acl->size(), 0))

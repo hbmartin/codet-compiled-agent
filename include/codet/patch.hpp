@@ -17,6 +17,9 @@ struct PatchFileOps {
   virtual void sync_directory(const fs::path &) const;
   // Empty means no ACL. Read failures retain their errno in a std::system_error.
   virtual std::string read_acl(int fd, const fs::path &path) const;
+#ifdef __linux__
+  virtual std::optional<std::string> read_selinux_label(int fd, const fs::path &path) const;
+#endif
   virtual void preserve_metadata(const fs::path &source, int source_fd, const fs::path &staged,
                                  int staged_fd, const Cancellation &) const;
 };
