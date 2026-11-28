@@ -1075,6 +1075,17 @@ ToolResult Tools::execute(const ToolCall &call, const Cancellation &cancel) {
       completed.failure_after_completion = failure;
     return completed;
   };
+  const auto failure_hook = [&](const Error &failure) {
+    run_hooks("PostToolUseFailure",
+              {{"hook_event_name", "PostToolUseFailure"},
+               {"tool_name",
+                tool_definition(call.name) ? tool_definition(call.name)->hook_name : call.name},
+               {"tool", call.name},
+               {"tool_input", invocation},
+               {"cwd", invocation_cwd},
+               {"error", failure.what()}},
+              cancel);
+  };
   try {
     cancel.check();
     if (call.name == "Grep")
@@ -1170,7 +1181,8 @@ ToolResult Tools::execute(const ToolCall &call, const Cancellation &cancel) {
                          .text;
     try {
       HookOutcome post;
-      if (!result.metadata.value("already_completed", false) &&
+      if (!(call.name == "apply_patch" && cancel.requested) &&
+          !result.metadata.value("already_completed", false) &&
           !((call.name == "exec_command" || call.name == "write_stdin") &&
             result.metadata.contains("session_id")))
         post = run_hooks("PostToolUse",
@@ -1258,21 +1270,49 @@ ToolResult Tools::execute(const ToolCall &call, const Cancellation &cancel) {
     reference.text = Json({{"metadata", result.metadata}}).dump();
     reference_results({reference});
     return result;
+  } catch (const IncompletePatchRollback &error) {
+    ToolResult result{
+        error.what(), true, {{"action_completed", false}, {"recovery", "rollback_incomplete"}}};
+    if (error.code == 130)
+      result.failure_after_completion = std::current_exception();
+    else {
+      try {
+        failure_hook(error);
+      } catch (...) {
+        if (fatal(std::current_exception()))
+          result.failure_after_completion = std::current_exception();
+      }
+    }
+    if (result.content.size() > response_limit) {
+      Message report;
+      report.role = "tool";
+      report.tool_call_id = call.id;
+      report.text =
+          Json({{"content", result.content}, {"is_error", true}, {"metadata", result.metadata}})
+              .dump();
+      try {
+        result.metadata["result_path"] = retain_result(report);
+        result.metadata["projection_truncated"] = true;
+        result.message_id = std::move(report.message_id);
+        result.result_file = std::move(report.result_file);
+        result.content = bounded_text(
+            "Patch rollback needs attention. Read the full recovery report at result_path.",
+            response_limit);
+      } catch (const std::exception &archive_error) {
+        // Without a durable archive, the journal itself must carry every recovery path.
+        result.metadata["capture_error"] = bounded_text(archive_error.what(), 512);
+        if (!result.failure_after_completion && fatal(std::current_exception()))
+          result.failure_after_completion = std::current_exception();
+      }
+    }
+    return result;
   } catch (const Error &e) {
     if (action_completed)
       return preserve_completed(std::current_exception(), e.what());
     if (e.code == 130)
       throw;
     try {
-      run_hooks("PostToolUseFailure",
-                {{"hook_event_name", "PostToolUseFailure"},
-                 {"tool_name",
-                  tool_definition(call.name) ? tool_definition(call.name)->hook_name : call.name},
-                 {"tool", call.name},
-                 {"tool_input", invocation},
-                 {"cwd", invocation_cwd},
-                 {"error", e.what()}},
-                cancel);
+      failure_hook(e);
     } catch (const Error &hook_error) {
       if (hook_error.code == 130)
         throw;

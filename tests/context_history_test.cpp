@@ -1,10 +1,13 @@
 #include "codet/artifacts.hpp"
 #include "codet/computer.hpp"
 #include "codet/context.hpp"
+#include "codet/detail/directory_sync.hpp"
 #include "codet/interaction.hpp"
 #include "codet/prompt.hpp"
 #include "prompt_support.hpp"
 #include "temp.hpp"
+#include <cerrno>
+#include <cstring>
 #include <fcntl.h>
 #include <fstream>
 #include <future>
@@ -430,6 +433,45 @@ TEST_F(History, RelocationAndForkRebindOnlyExistingLedgersAndReplayRelativeImage
   const auto child = relocated.fork(loaded);
   EXPECT_EQ(child.messages[0].artifact_index, artifact_index_reference(child.id));
   EXPECT_EQ(image_history_position(artifact_directory(config), files, child.id)["observations"], 1);
+}
+TEST(DirectorySync, ReportsTheFailedOperationPathAndSystemError) {
+  TempDirectory dir;
+  for (const std::string op : {"fcntl", "fstat", "fsync"}) {
+    SCOPED_TRACE(op);
+    codet::detail::DirectorySyncOps ops;
+    if (op == "fcntl")
+      ops.set_cloexec = [](int) {
+        errno = EBADF;
+        return -1;
+      };
+    if (op == "fstat")
+      ops.stat_fd = [](int, struct stat *) {
+        errno = EBADF;
+        return -1;
+      };
+    if (op == "fsync")
+      ops.sync_fd = [](int) {
+        errno = EIO;
+        return -1;
+      };
+    try {
+      codet::detail::sync_directory(dir.root, ops);
+      FAIL() << "Expected a directory sync error";
+    } catch (const Error &e) {
+      EXPECT_THAT(e.what(), AllOf(HasSubstr(op), HasSubstr(dir.root.string()),
+                                  HasSubstr(std::strerror(op == "fsync" ? EIO : EBADF))));
+    }
+  }
+  NativeFileSystem files;
+  const auto file = dir.root / "regular";
+  files.atomic_write(file, "contents");
+  try {
+    files.sync_directory(file);
+    FAIL() << "Expected a file type error";
+  } catch (const Error &e) {
+    EXPECT_STREQ(e.what(), ("Cannot synchronize a non-directory: " + file.string()).c_str());
+  }
+  EXPECT_NO_THROW(files.sync_directory(dir.root));
 }
 TEST_F(History, ForkRequiresDurableMarkerBeforeStagingChildLedger) {
   struct MarkerFiles : InspectFiles {

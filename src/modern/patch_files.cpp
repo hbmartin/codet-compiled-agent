@@ -3,9 +3,12 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdint>
 #include <cstring>
 #include <fcntl.h>
+#include <string_view>
 #include <sys/stat.h>
+#include <system_error>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <copyfile.h>
@@ -59,9 +62,26 @@ bool same_identity(const struct stat &a, const struct stat &b) {
   return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
 }
 
-// Attribute names are nonempty. The empty key records the ACL independently of them.
-using PatchMetadata = std::map<std::string, std::string>;
-PatchMetadata read_metadata(const fs::path &path, const Cancellation &cancel);
+enum class MetadataRead : std::uint8_t { strict, deletion, published };
+struct PatchMetadata {
+  // The empty key denotes the ACL. A present key with no value is known by
+  // name, but its value could not be read under the Delete policy.
+  std::map<std::string, std::optional<std::string>> values;
+  bool listed = true;
+
+  bool matches(const PatchMetadata &observed) const {
+    if (listed && (!observed.listed || values.size() != observed.values.size()))
+      return false;
+    for (const auto &entry : values) {
+      const auto it = observed.values.find(entry.first);
+      if (it == observed.values.end() || (entry.second && entry.second != it->second))
+        return false;
+    }
+    return true;
+  }
+};
+PatchMetadata read_metadata(const PatchFileOps &, const fs::path &, const Cancellation &,
+                            MetadataRead, const PatchMetadata *expected = nullptr);
 
 bool same_version(const struct stat &a, const struct stat &b, bool check_ctime = true) {
 #ifdef __APPLE__
@@ -80,28 +100,58 @@ bool same_version(const struct stat &a, const struct stat &b, bool check_ctime =
           (changed_a.tv_sec == changed_b.tv_sec && changed_a.tv_nsec == changed_b.tv_nsec));
 }
 
+enum class VersionCheck : std::uint8_t { unchanged, namespace_change, rollback_destination };
+
 struct FileVersion {
   struct stat status {};
   std::string hash;
   PatchMetadata metadata;
+  const PatchFileOps &ops;
+  MetadataRead source_policy = MetadataRead::strict;
+
+  explicit FileVersion(const PatchFileOps &operations) : ops(operations) {}
 
   // link and rename may advance ctime. Only accept the new timestamp once the
   // identity, other stat fields, contents and independent metadata still match.
-  struct stat verify(const fs::path &path, const Cancellation &cancel,
-                     bool namespace_changed) const {
-    const auto observed = inspect(path);
-    if (!same_version(status, observed, !namespace_changed) ||
-        digest(NativeFileSystem{}.read(path)) != hash ||
-        (namespace_changed && read_metadata(path, cancel) != metadata) ||
-        !same_version(inspect(path), observed))
-      throw Error("File changed during patch: " + path.string());
-    return observed;
+  struct stat verify(const fs::path &path, const Cancellation &cancel, VersionCheck check,
+                     MetadataRead policy) const {
+    // A writer may attach an application attribute during the post-link check.
+    // Restart that observation only across a ctime-only change at this boundary.
+    for (int attempt = 0; attempt < 3; ++attempt) {
+      const auto observed = inspect(path);
+      if (!same_version(status, observed, check != VersionCheck::namespace_change) ||
+          digest(NativeFileSystem{}.read(path)) != hash)
+        break;
+      bool complete = true;
+      if (check != VersionCheck::unchanged) {
+        try {
+          if (!metadata.matches(read_metadata(ops, path, cancel, policy, &metadata)))
+            break;
+        } catch (const std::system_error &error) {
+          if (policy != MetadataRead::published || error.code() != std::errc::result_out_of_range)
+            throw Error(error.what());
+          // flistxattr/getxattr can report ERANGE if a writer changed the list
+          // or value between sizing and reading it.
+          complete = false;
+        }
+      }
+      const auto final = inspect(path);
+      if (complete && same_version(observed, final))
+        return final;
+      if (policy != MetadataRead::published || !same_version(observed, final, false))
+        break;
+    }
+    throw Error("File changed during patch: " + path.string());
   }
   void verify(const fs::path &path, const Cancellation &cancel) const {
-    (void)verify(path, cancel, false);
+    (void)verify(path, cancel, VersionCheck::unchanged, source_policy);
   }
   void record_namespace_change(const fs::path &path, const Cancellation &cancel) {
-    status = verify(path, cancel, true);
+    status = verify(path, cancel, VersionCheck::namespace_change, source_policy);
+  }
+  void record_publication(const fs::path &path, bool allow_annotations) {
+    status = verify(path, Cancellation{}, VersionCheck::namespace_change,
+                    allow_annotations ? MetadataRead::published : MetadataRead::strict);
   }
 };
 
@@ -111,10 +161,11 @@ using SourceVersions = std::map<std::pair<dev_t, ino_t>, FileVersion>;
   try {
     std::rethrow_exception(primary);
   } catch (const Error &error) {
-    throw Error(std::string(error.what()) + "\nPatch rollback needs attention:" + failure,
-                error.code);
+    throw IncompletePatchRollback(
+        std::string(error.what()) + "\nPatch rollback needs attention:" + failure, error.code);
   } catch (const std::exception &error) {
-    throw Error(std::string(error.what()) + "\nPatch rollback needs attention:" + failure);
+    throw IncompletePatchRollback(std::string(error.what()) +
+                                  "\nPatch rollback needs attention:" + failure);
   }
 }
 
@@ -146,14 +197,18 @@ public:
   }
   void restore_retired(const fs::path &path, const PatchFileOps &ops,
                        const std::exception_ptr &primary, FileVersion *known = nullptr) {
+    const char *context = "Could not link captured file at ";
     try {
       ops.link_exclusive(retired, path);
-      if (known)
+      if (known) {
+        context = "Could not verify restored link at ";
         known->record_namespace_change(path, Cancellation{});
+      }
+      context = "Could not sync directory after restoring link at ";
       ops.sync_directory(path.parent_path());
     } catch (const std::exception &error) {
       keep();
-      rollback_error(primary, "\nCould not restore " + path.string() + "; retained at " +
+      rollback_error(primary, "\n" + std::string(context) + path.string() + "; retained at " +
                                   retired.string() + ": " + error.what());
     }
   }
@@ -166,9 +221,11 @@ void retire_verified(const fs::path &path, Stage &stage, FileVersion &expected,
                      const PatchFileOps &ops, const Cancellation &cancel) {
   // A directory cannot replace a regular file by rename. With an empty slot
   // the rename could instead take an entire competing directory off its public path.
-  Descriptor placeholder(::open(stage.retired.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600));
-  if (placeholder.fd < 0)
+  const int placeholder = ::open(stage.retired.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+  if (placeholder < 0)
     io_error("Reserve patch retirement slot", stage.retired);
+  if (::close(placeholder) != 0)
+    io_error("Close patch retirement slot", stage.retired);
   ops.retire(path, stage.retired);
   try {
     expected.record_namespace_change(stage.retired, cancel);
@@ -209,24 +266,32 @@ void create_parents(const fs::path &parent, const PatchFileOps &ops) {
   }
 }
 
+#if defined(__APPLE__) || defined(__linux__)
+[[noreturn]] void metadata_error(const char *message, const fs::path &path, int reason) {
+  throw std::system_error(reason, std::generic_category(),
+                          std::string(message) + " " + path.string());
+}
+#endif
+
 #ifdef __APPLE__
 size_t attr_size(int fd, const std::string &name, const fs::path &path) {
   const auto n = ::fgetxattr(fd, name.c_str(), nullptr, 0, 0, 0);
   if (n < 0)
-    io_error("Read patch attribute in", path);
+    metadata_error("Read patch attribute in", path, errno);
   return static_cast<size_t>(n);
 }
 std::set<std::string> attr_names(int fd, const fs::path &path) {
   const auto n = ::flistxattr(fd, nullptr, 0, 0);
   if (n < 0)
-    io_error("Enumerate patch attributes in", path);
+    metadata_error("Enumerate patch attributes in", path, errno);
   if (n > ssize_t{1024} * 1024)
-    throw Error("Attribute list too large to verify: " + path.string());
+    metadata_error("Attribute list too large to verify:", path, E2BIG);
   if (!n)
     return {};
   std::string names(static_cast<size_t>(n), '\0');
-  if (::flistxattr(fd, names.data(), names.size(), 0) != n)
-    throw Error("Cannot verify attribute list: " + path.string());
+  const auto got = ::flistxattr(fd, names.data(), names.size(), 0);
+  if (got != n)
+    metadata_error("Cannot verify attribute list:", path, got < 0 ? errno : ERANGE);
   std::set<std::string> result;
   for (size_t i = 0; i < names.size();) {
     const auto end = names.find('\0', i);
@@ -240,10 +305,11 @@ std::set<std::string> attr_names(int fd, const fs::path &path) {
 std::string attribute(int fd, const std::string &name, const fs::path &path) {
   const auto n = attr_size(fd, name, path);
   if (n > size_t{1024} * 1024)
-    throw Error("Attribute too large to preserve: " + path.string() + " (" + name + ")");
+    metadata_error("Attribute too large to preserve:", path, E2BIG);
   std::string value(n, '\0');
-  if (::fgetxattr(fd, name.c_str(), value.data(), n, 0, 0) != static_cast<ssize_t>(n))
-    throw Error("Cannot read attribute: " + path.string() + " (" + name + ")");
+  const auto got = ::fgetxattr(fd, name.c_str(), value.data(), n, 0, 0);
+  if (got != static_cast<ssize_t>(n))
+    metadata_error("Cannot read attribute:", path, got < 0 ? errno : ERANGE);
   return value;
 }
 std::string acl_text(int fd, const fs::path &path) {
@@ -251,13 +317,13 @@ std::string acl_text(int fd, const fs::path &path) {
   if (!acl) {
     if (errno == ENOENT)
       return {};
-    io_error("Read patch ACL on", path);
+    metadata_error("Read patch ACL on", path, errno);
   }
   std::unique_ptr<void, decltype(&::acl_free)> owner(acl, ::acl_free);
   ssize_t size = 0;
   char *text = ::acl_to_text(acl, &size);
   if (!text || size < 0)
-    io_error("Inspect patch ACL on", path);
+    metadata_error("Inspect patch ACL on", path, errno);
   std::unique_ptr<void, decltype(&::acl_free)> text_owner(text, ::acl_free);
   return {text, static_cast<size_t>(size)};
 }
@@ -267,7 +333,7 @@ void read_fork(const fs::path &source, const Cancellation &cancel, Consume consu
   const auto from = source / "..namedfork/rsrc";
   Descriptor input(::open(from.c_str(), O_RDONLY));
   if (input.fd < 0)
-    io_error("Open patch resource fork", from);
+    metadata_error("Open patch resource fork", from, errno);
   std::array<char, 32768> data{};
   for (;;) {
     cancel.check();
@@ -275,7 +341,7 @@ void read_fork(const fs::path &source, const Cancellation &cancel, Consume consu
     if (n < 0 && errno == EINTR)
       continue;
     if (n < 0)
-      io_error("Read patch resource fork", from);
+      metadata_error("Read patch resource fork", from, errno);
     if (!n)
       return;
     consume(data.data(), static_cast<size_t>(n));
@@ -315,40 +381,82 @@ std::optional<std::string> linux_acl(int fd, const fs::path &path) {
   if (size < 0) {
     if (errno == ENODATA || errno == EOPNOTSUPP)
       return std::nullopt;
-    io_error("Inspect patch access ACL on", path);
+    metadata_error("Inspect patch access ACL on", path, errno);
   }
   std::string value(static_cast<size_t>(size), '\0');
-  if (::fgetxattr(fd, access_acl, value.data(), value.size()) != size)
-    throw Error("Cannot read patch access ACL: " + path.string());
+  const auto got = ::fgetxattr(fd, access_acl, value.data(), value.size());
+  if (got != size)
+    metadata_error("Cannot read patch access ACL:", path, got < 0 ? errno : ERANGE);
   return value;
 }
 #endif
 
-PatchMetadata read_metadata(const fs::path &path, int fd, const Cancellation &cancel) {
+template <class Read>
+auto metadata_part(MetadataRead policy, Read read) -> std::optional<decltype(read())> {
+  try {
+    return read();
+  } catch (const std::system_error &error) {
+    const auto reason = error.code();
+    if (policy == MetadataRead::deletion &&
+        (reason == std::errc::permission_denied || reason == std::errc::operation_not_permitted ||
+         reason == std::errc::argument_list_too_long))
+      return std::nullopt;
+    if (policy == MetadataRead::published && reason == std::errc::result_out_of_range)
+      throw;
+    throw Error(error.what());
+  }
+}
+
+#ifdef __APPLE__
+bool application_attribute(const std::string &name) {
+  const auto separator = name.find('.');
+  if (!separator || separator == std::string::npos || separator + 1 == name.size())
+    return false;
+  const std::string_view value(name);
+  for (const std::string_view reserved : {"com.apple", "system", "security", "trusted"})
+    if (value.substr(0, reserved.size()) == reserved &&
+        (value.size() == reserved.size() || value[reserved.size()] == '.'))
+      return false;
+  return true;
+}
+#endif
+
+PatchMetadata read_metadata(const PatchFileOps &ops, const fs::path &path, int fd,
+                            const Cancellation &cancel, MetadataRead policy,
+                            const PatchMetadata *expected) {
   cancel.check();
   PatchMetadata result;
+  result.values.emplace("", metadata_part(policy, [&] { return ops.read_acl(fd, path); }));
 #ifdef __APPLE__
-  result.emplace("", acl_text(fd, path));
-  for (const auto &name : attr_names(fd, path)) {
-    cancel.check();
-    result.emplace(name, name == "com.apple.ResourceFork" ? fork_digest(path, cancel)
-                                                          : digest(attribute(fd, name, path)));
+  auto names = metadata_part(policy, [&] { return attr_names(fd, path); });
+  if (!names) {
+    result.listed = false;
+    return result;
   }
-#elif defined(__linux__)
-  if (auto acl = linux_acl(fd, path))
-    result.emplace("", std::move(*acl));
+  for (const auto &name : *names) {
+    cancel.check();
+    if (policy == MetadataRead::published && expected && !expected->values.count(name) &&
+        application_attribute(name))
+      continue; // Do not read or adopt an annotating writer's value.
+    result.values.emplace(name, metadata_part(policy, [&] {
+                            return name == "com.apple.ResourceFork"
+                                       ? fork_digest(path, cancel)
+                                       : digest(attribute(fd, name, path));
+                          }));
+  }
 #else
-  (void)path;
-  (void)fd;
+  (void)expected;
 #endif
   return result;
 }
 
-PatchMetadata read_metadata(const fs::path &path, const Cancellation &cancel) {
+PatchMetadata read_metadata(const PatchFileOps &ops, const fs::path &path,
+                            const Cancellation &cancel, MetadataRead policy,
+                            const PatchMetadata *expected) {
   Descriptor input(::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW));
   if (input.fd < 0)
     io_error("Open patch file metadata in", path);
-  return read_metadata(path, input.fd, cancel);
+  return read_metadata(ops, path, input.fd, cancel, policy, expected);
 }
 
 struct Prepared {
@@ -359,15 +467,27 @@ struct Prepared {
   FileVersion replacement;
   bool published = false, retired = false, unreadable_add = false;
 
-  Prepared(const PatchChange &c, const PatchFileOps &o) : change(c), ops(o) {}
+  Prepared(const PatchChange &c, const PatchFileOps &o) : change(c), ops(o), replacement(o) {}
   void prepare(SourceVersions &sources, const Cancellation &cancel) {
     const auto &src = change.source, &dst = change.destination;
     if (!src.empty()) {
       const auto status = inspect(src);
-      auto [it, inserted] = sources.try_emplace({status.st_dev, status.st_ino});
+      auto [it, inserted] = sources.try_emplace({status.st_dev, status.st_ino}, ops);
       original = &it->second;
-      if (inserted)
-        *original = {status, change.before_hash, read_metadata(src, cancel)};
+      if (inserted) {
+        original->status = status;
+        original->hash = change.before_hash;
+        original->source_policy = dst.empty() ? MetadataRead::deletion : MetadataRead::strict;
+        original->metadata = read_metadata(ops, src, cancel, original->source_policy);
+      } else if (!dst.empty() && original->source_policy == MetadataRead::deletion) {
+        // Another change edits a hard-link alias. That makes complete metadata
+        // mandatory for this shared inode before any operation may publish.
+        auto complete = read_metadata(ops, src, cancel, MetadataRead::strict);
+        if (!original->metadata.matches(complete))
+          throw Error("File changed while preparing patch: " + src.string());
+        original->metadata = std::move(complete);
+        original->source_policy = MetadataRead::strict;
+      }
       if (change.before_hash != original->hash)
         throw Error("File changed while preparing patch: " + src.string());
       original->verify(src, cancel);
@@ -408,7 +528,11 @@ struct Prepared {
            ::fchown(out.fd, status.st_uid, status.st_gid)) ||
           ::fchmod(out.fd, status.st_mode & 0777))
         io_error("Preserve patch permissions on", dst);
-      ops.preserve_metadata(backup->file, input.fd, staged->file, out.fd, cancel);
+      try {
+        ops.preserve_metadata(backup->file, input.fd, staged->file, out.fd, cancel);
+      } catch (const std::system_error &error) {
+        throw Error(error.what());
+      }
       if (::fstat(out.fd, &created) || created.st_uid != status.st_uid ||
           created.st_gid != status.st_gid || (created.st_mode & 07777) != (status.st_mode & 07777))
         throw Error("Cannot verify staged patch permissions: " + dst.string());
@@ -430,8 +554,9 @@ struct Prepared {
       // a later rollback cannot prove its contents and metadata are still ours.
       unreadable_add = true;
     } else {
-      replacement.metadata = read_metadata(staged->file, out.fd, cancel);
-      if (original && replacement.metadata != original->metadata)
+      replacement.metadata =
+          read_metadata(ops, staged->file, out.fd, cancel, MetadataRead::strict, nullptr);
+      if (original && !original->metadata.matches(replacement.metadata))
         throw Error("Cannot verify staged patch metadata: " + dst.string());
     }
   }
@@ -450,8 +575,9 @@ struct Prepared {
         if (!same_version(replacement.status, inspect(dst), false))
           throw Error("Patch destination changed after publication: " + dst.string());
       } else {
-        replacement.record_namespace_change(dst, Cancellation{});
+        replacement.record_publication(dst, src.empty() || src == dst);
       }
+      cancel.check();
       ops.sync_directory(dst.parent_path());
     }
     if (backup && src != dst) {
@@ -461,9 +587,10 @@ struct Prepared {
       original->verify(src, cancel);
       retire_verified(src, *backup, *original, ops, cancel);
       retired = true;
+      cancel.check();
       ops.sync_directory(src.parent_path());
       if (published)
-        replacement.verify(dst, cancel);
+        replacement.verify(dst, Cancellation{});
     }
   }
 
@@ -479,7 +606,7 @@ struct Prepared {
     if (published) {
       if (unreadable_add)
         throw Error("Cannot verify unreadable patch addition for rollback: " + dst.string());
-      replacement.verify(dst, undo);
+      (void)replacement.verify(dst, undo, VersionCheck::rollback_destination, MetadataRead::strict);
       if (src == dst) {
         original->verify(backup->file, undo);
         replace_verified(dst, *staged, replacement, backup->file, ops, undo);
@@ -517,6 +644,17 @@ void PatchFileOps::sync_directory(const fs::path &path) const {
   Descriptor directory(::open(path.c_str(), O_RDONLY | O_NOFOLLOW));
   if (directory.fd < 0 || ::fsync(directory.fd))
     io_error("Sync patch directory", path);
+}
+std::string PatchFileOps::read_acl(int fd, const fs::path &path) const {
+#ifdef __APPLE__
+  return acl_text(fd, path);
+#elif defined(__linux__)
+  return linux_acl(fd, path).value_or(std::string{});
+#else
+  (void)fd;
+  (void)path;
+  return {};
+#endif
 }
 void PatchFileOps::preserve_metadata(const fs::path &source, int source_fd, const fs::path &staged,
                                      int staged_fd, const Cancellation &cancel) const {
@@ -568,6 +706,7 @@ void publish_native_patch(const std::vector<PatchChange> &changes, const Cancell
   // Each operation owns its recovery names, but multiple names can address one
   // source inode. Share its verified ctime through forward and reverse operations.
   SourceVersions sources;
+  cancel.check();
   std::vector<Prepared> prepared;
   prepared.reserve(changes.size());
   for (const auto &change : changes) {
@@ -576,11 +715,12 @@ void publish_native_patch(const std::vector<PatchChange> &changes, const Cancell
     prepared.back().prepare(sources, cancel);
   }
   try {
+    // Each commit checks cancellation before its final directory sync. Once
+    // that sync succeeds, a pending request applies to the next operation.
     for (auto &operation : prepared) {
       cancel.check();
       operation.commit(cancel);
     }
-    cancel.check();
   } catch (...) {
     const auto primary = std::current_exception();
     std::string failures;

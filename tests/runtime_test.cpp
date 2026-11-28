@@ -4,6 +4,7 @@
 #include "codet/detail/prepared_prompt.hpp"
 #include "codet/interaction.hpp"
 #include "codet/output.hpp"
+#include "codet/patch.hpp"
 #include "codet/process_control.hpp"
 #include "codet/tool_registry.hpp"
 #include "temp.hpp"
@@ -501,6 +502,220 @@ struct OneCall : Provider {
     return {message, {}, "tool_calls"};
   }
 };
+struct PatchReceiptFiles : FileSystem, PatchFileOps {
+  NativeFileSystem native;
+  std::function<void(const fs::path &)> synced;
+  bool fail_archive = false;
+  size_t patches = 0;
+  std::string read(const fs::path &path, size_t limit) const override {
+    return native.read(path, limit);
+  }
+  void atomic_write(const fs::path &path, const std::string &text, bool private_file) override {
+    if (fail_archive && path.parent_path().parent_path().filename() == "results")
+      throw Error("injected archive failure");
+    native.atomic_write(path, text, private_file);
+  }
+  void publish_patch(const std::vector<PatchChange> &changes, const Cancellation &token) override {
+    ++patches;
+    publish_native_patch(changes, token, *this);
+  }
+  void sync_directory(const fs::path &path) const override {
+    PatchFileOps::sync_directory(path);
+    synced(path);
+  }
+  void remove(const fs::path &path) override {
+    native.remove(path);
+  }
+  fs::path canonical(const fs::path &path) const override {
+    return native.canonical(path);
+  }
+};
+struct PatchReceipt : Runtime {
+  PatchReceiptFiles patch_files;
+  Recording jobs;
+  Json item;
+  std::string session_id;
+  void SetUp() override {
+    Runtime::SetUp();
+    config.permission_mode = "accept-edits";
+    config.provider = "openai";
+    config.providers["openai"].wire_api = "chat";
+    config.providers["openai"].api_key = "fixture";
+    config.model = "fixture";
+    config.max_turns = 1;
+    config.tool_output_limit = 256;
+  }
+  void interrupted_patch(const std::string &body) {
+    StateStore store(config.home);
+    auto session = store.create();
+    session_id = session.id;
+    Tools tools(config, patch_files, jobs, http, clock);
+    OneCall provider;
+    provider.tool = {
+        "patch-once", "apply_patch", {{"patch", "*** Begin Patch\n" + body + "*** End Patch"}}};
+    Agent agent(config, provider, tools, store, [&](const Json &event) {
+      if (event.at("type") == "item.completed" &&
+          event.at("item").value("id", "") == provider.tool.id)
+        item = event.at("item");
+    });
+    try {
+      agent.run(session, "apply once", cancel);
+      FAIL() << "expected interrupted turn";
+    } catch (const Error &error) {
+      EXPECT_EQ(error.code, 130) << error.what();
+    }
+    EXPECT_EQ(provider.requests, 1u);
+    EXPECT_EQ(patch_files.patches, 1u);
+  }
+  // Drive a fresh agent through the real provider adapter and capture its outbound tool text.
+  std::string resume(StateStore &store, Session &session, Tools &tools) {
+    struct Reply : HttpTransport {
+      std::string tool_text;
+      HttpResponse perform(const HttpRequest &request, const Cancellation &,
+                           const ChunkSink &sink) override {
+        for (const auto &message : Json::parse(request.body).at("messages").get<Json::array_t>())
+          if (message.at("role") == "tool" && message.at("tool_call_id") == "patch-once")
+            tool_text = message.at("content");
+        sink("data: "
+             "{\"choices\":[{\"delta\":{\"content\":\"observed\"},\"finish_reason\":\"stop\"}]}"
+             "\n\ndata: [DONE]\n\n");
+        return {200, ""};
+      }
+    } reply;
+    CredentialStore credentials(config.home, files, clock);
+    ApiProvider provider(reply, credentials, clock);
+    Agent agent(config, provider, tools, store, {});
+    EXPECT_EQ(agent.run(session, "inspect the previous result", Cancellation{}).text, "observed");
+    EXPECT_EQ(patch_files.patches, 1u);
+    return reply.tool_text;
+  }
+};
+TEST_F(PatchReceipt, SuccessfulFinalSyncIsJournaledBeforePendingCancellation) {
+  const auto target = config.cwd / "once";
+  patch_files.synced = [&](const fs::path &path) {
+    if (path == config.cwd && fs::exists(target)) {
+      EXPECT_EQ(files.read(target), "kept\n");
+      cancel.requested = true;
+    }
+  };
+  interrupted_patch("*** Add File: once\n+kept\n");
+  ASSERT_TRUE(cancel.requested);
+  ASSERT_EQ(item.at("status"), "completed");
+  EXPECT_EQ(files.read(target), "kept\n");
+  StateStore reopened(config.home);
+  auto session = reopened.load_id(session_id);
+  ASSERT_EQ(session.messages.back().tool_call_id, "patch-once");
+  const auto receipt = Json::parse(session.messages.back().text);
+  EXPECT_FALSE(receipt.at("is_error"));
+  EXPECT_EQ(receipt.at("metadata").at("paths"), Json::array({target.string()}));
+  EXPECT_THAT(receipt.at("content").get<std::string>(), HasSubstr("Applied 1"));
+  Tools tools(config, patch_files, jobs, http, clock);
+  EXPECT_THAT(resume(reopened, session, tools), HasSubstr("Applied 1"));
+}
+TEST_F(PatchReceipt, InterruptedRollbackReportIsReadableByTheResumedProvider) {
+  for (const auto mode : {"archive", "inline", "failed-archive"}) {
+    SCOPED_TRACE(mode);
+    const auto folder = config.cwd / mode, src = folder / std::string(170, 's'),
+               dst = folder / "destination", late = folder / "late";
+    fs::create_directories(folder);
+    files.atomic_write(src, "original\n");
+    patch_files.patches = 0;
+    cancel.requested = false;
+    config.tool_output_limit = std::string_view(mode) == "inline" ? 65536 : 256;
+    patch_files.fail_archive = std::string_view(mode) == "failed-archive";
+    patch_files.synced = [&](const fs::path &path) {
+      if (path == folder && fs::exists(dst) && !fs::exists(src)) {
+        EXPECT_EQ(files.read(dst), "edited\n");
+        files.atomic_write(src, "competing\n");
+        cancel.requested = true;
+      }
+    };
+    interrupted_patch("*** Update File: " + src.string() + "\n*** Move to: " + dst.string() +
+                      "\n@@\n-original\n+edited\n*** Add File: " + late.string() + "\n+later\n");
+    ASSERT_TRUE(cancel.requested);
+    ASSERT_EQ(item.at("status"), "failed");
+    EXPECT_FALSE(fs::exists(late));
+    EXPECT_EQ(files.read(src), "competing\n");
+    EXPECT_EQ(files.read(dst), "edited\n");
+    StateStore reopened(config.home);
+    auto session = reopened.load_id(session_id);
+    ASSERT_EQ(session.messages.back().tool_call_id, "patch-once");
+    auto result = Json::parse(session.messages.back().text);
+    ASSERT_TRUE(result.at("is_error"));
+    EXPECT_FALSE(result.at("metadata").at("action_completed"));
+    EXPECT_EQ(result.at("metadata").at("recovery"), "rollback_incomplete");
+    const auto ref = session.messages.back().result_file;
+    const auto archive = artifact_directory(config) / ref;
+    if (std::string_view(mode) == "archive") {
+      ASSERT_FALSE(ref.empty());
+      EXPECT_LE(result.at("content").get<std::string>().size(), config.tool_output_limit);
+      EXPECT_THAT(reopened.references(session.id), Contains(ref));
+      result = Json::parse(Json::parse(files.read(archive)).at("text").get<std::string>());
+    } else {
+      EXPECT_TRUE(ref.empty());
+      if (patch_files.fail_archive) {
+        EXPECT_EQ(result.at("metadata").at("capture_error"), "injected archive failure");
+      }
+    }
+    const auto report = result.at("content").get<std::string>();
+    constexpr std::string_view label = "(before-image: ";
+    const auto offset = report.find(label);
+    ASSERT_NE(offset, std::string::npos) << report;
+    ASSERT_EQ(report.back(), ')');
+    const auto begin = offset + label.size();
+    const auto saved = report.substr(begin, report.size() - begin - 1);
+    EXPECT_EQ(files.read(saved), "original\n");
+    Tools tools(config, patch_files, jobs, http, clock);
+    const auto tool_text = resume(reopened, session, tools);
+    EXPECT_THAT(tool_text, HasSubstr("Tool error:"));
+    EXPECT_THAT(tool_text, HasSubstr(ref.empty() ? saved : archive.string()));
+    if (!ref.empty()) {
+      config.tool_output_limit = 8192;
+      const auto read =
+          tools.execute(call("read_file", {{"path", archive.string()}}), Cancellation{});
+      EXPECT_FALSE(read.error) << read.content;
+      EXPECT_THAT(read.content, HasSubstr(saved));
+    }
+  }
+}
+TEST_F(PatchReceipt, IncompleteRollbackRunsTheOrdinaryFailureHookWithoutCancellation) {
+  const auto src = config.cwd / "source", dst = config.cwd / "destination",
+             late = config.cwd / "late";
+  files.atomic_write(src, "original\n");
+  patch_files.synced = [&](const fs::path &path) {
+    if (path == config.cwd && fs::exists(dst) && !fs::exists(src)) {
+      files.atomic_write(src, "competing source\n");
+      files.atomic_write(late, "competing destination\n");
+      throw std::runtime_error("directory sync failed at byte \xff");
+    }
+  };
+  config.hooks["PostToolUseFailure"] = Json::array({{{"command", "observe failure"}}});
+  Json failure;
+  jobs.hook = [&](const ProcessSpec &spec) {
+    failure = Json::parse(files.read(spec.argv.back()));
+    return ProcessResult{};
+  };
+  Tools tools(config, patch_files, jobs, http, clock);
+  const auto result = tools.execute(
+      call("apply_patch",
+           {{"patch",
+             "*** Begin Patch\n*** Update File: source\n*** Move to: "
+             "destination\n@@\n-original\n+edited\n*** Add File: late\n+later\n*** End Patch"}}),
+      cancel);
+  EXPECT_TRUE(result.error);
+  EXPECT_FALSE(result.failure_after_completion);
+  EXPECT_EQ(result.metadata.at("recovery"), "rollback_incomplete");
+  EXPECT_EQ(failure.at("hook_event_name"), "PostToolUseFailure");
+  EXPECT_THAT(failure.at("error").get<std::string>(), HasSubstr("before-image: "));
+  ASSERT_FALSE(result.result_file.empty());
+  const auto archive = Json::parse(files.read(artifact_directory(config) / result.result_file));
+  const auto diagnostic = Json::parse(archive.at("text").get<std::string>()).at("content");
+  EXPECT_EQ(diagnostic, failure.at("error"));
+  EXPECT_THAT(diagnostic.get<std::string>(), HasSubstr("directory sync failed at byte \uFFFD"));
+  EXPECT_EQ(files.read(src), "competing source\n");
+  EXPECT_EQ(files.read(late), "competing destination\n");
+  EXPECT_EQ(files.read(dst), "edited\n");
+}
 TEST_F(Runtime, CompletedPatchIsJournaledBeforeFatalPostHookWithoutReplay) {
   config.permission_mode = "accept-edits";
   config.hooks = {{"PostToolUse", Json::array({{{"command", "fatal"}}})}};

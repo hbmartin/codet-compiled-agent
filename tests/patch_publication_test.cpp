@@ -24,13 +24,17 @@ struct ControlledPatchOps : PatchFileOps {
   std::function<void(const std::string &, const fs::path &)> before = [](const auto &,
                                                                          const auto &) {};
   std::function<void(const fs::path &)> after_link = [](const auto &) {};
+  std::function<void(const fs::path &, const fs::path &)> before_retire = [](const auto &,
+                                                                             const auto &) {};
   std::function<void(const fs::path &)> after_retire = [](const auto &) {};
+  std::function<void(const fs::path &)> after_sync = [](const auto &) {};
   void link_exclusive(const fs::path &from, const fs::path &to) const override {
     before("link", to);
     PatchFileOps::link_exclusive(from, to);
     after_link(to);
   }
   void retire(const fs::path &from, const fs::path &private_name) const override {
+    before_retire(from, private_name);
     before("remove", from);
     PatchFileOps::retire(from, private_name);
     last_capture = private_name;
@@ -39,6 +43,7 @@ struct ControlledPatchOps : PatchFileOps {
   void sync_directory(const fs::path &path) const override {
     before("sync", path);
     PatchFileOps::sync_directory(path);
+    after_sync(path);
   }
   void preserve_metadata(const fs::path &source, int source_fd, const fs::path &staged,
                          int staged_fd, const Cancellation &cancel) const override {
@@ -379,8 +384,23 @@ TEST(PatchPublication, RetirementLeavesCompetingDirectoryAtItsPublicName) {
     std::vector<PatchChange> changes{change};
     if (rollback)
       changes.push_back({{}, late, {}, "later\n"});
-    bool failed_late = false, replaced = false;
+    bool failed_late = false, replaced = false, inspected_slot = false;
     ControlledPatchOps ops;
+    ops.before_retire = [&](const auto &from, const auto &slot) {
+      if (from != target || failed_late != rollback)
+        return;
+      struct stat reserved {};
+      ASSERT_EQ(::lstat(slot.c_str(), &reserved), 0);
+      ASSERT_TRUE(S_ISREG(reserved.st_mode));
+      for (const auto &entry : fs::directory_iterator("/dev/fd")) {
+        struct stat open_file {};
+        if (!::fstat(std::stoi(entry.path().filename().string()), &open_file)) {
+          EXPECT_FALSE(open_file.st_dev == reserved.st_dev && open_file.st_ino == reserved.st_ino)
+              << "Retirement slot is still open at rename: " << slot;
+        }
+      }
+      inspected_slot = true;
+    };
     ops.before = [&](const auto &op, const auto &path) {
       if (op == "link" && path == late) {
         failed_late = true;
@@ -394,6 +414,7 @@ TEST(PatchPublication, RetirementLeavesCompetingDirectoryAtItsPublicName) {
       }
     };
     EXPECT_THROW(publish_native_patch(changes, Cancellation{}, ops), Error);
+    ASSERT_TRUE(inspected_slot);
     ASSERT_TRUE(replaced);
     EXPECT_EQ(failed_late, rollback);
     ASSERT_TRUE(fs::is_directory(target));
@@ -609,6 +630,185 @@ TEST(PatchPublication, CancellationOfFinalAliasRestoresWholeBatch) {
     EXPECT_TRUE(fs::equivalent(a, b));
     EXPECT_EQ(files.read(a), "original\n");
   }
+}
+
+TEST(PatchPublication, CancellationBoundaryIsTheCheckBeforeTheFinalDirectorySync) {
+  for (std::string action : {"add", "update", "move", "delete"}) {
+    for (std::string phase : {"before", "during", "after", "sync-failure"}) {
+      SCOPED_TRACE(action + " " + phase);
+      TempDirectory dir;
+      NativeFileSystem files;
+      const auto source = dir.root / "source", dest = dir.root / "other/destination",
+                 earlier = dir.root / "earlier";
+      fs::create_directory(dest.parent_path());
+      PatchChange change = move_file(source, dest);
+      if (action == "add")
+        change.source.clear();
+      else
+        files.atomic_write(source, "original\n");
+      if (action == "update")
+        change.destination = source;
+      if (action == "delete")
+        change.destination.clear();
+      const bool retire_source = action == "move" || action == "delete";
+      const auto final_parent = (retire_source ? source : change.destination).parent_path();
+      ControlledPatchOps ops;
+      Cancellation cancel;
+      bool reached_name_change = false, entered_sync = false, finished_sync = false;
+      auto mark_name_change = [&] {
+        reached_name_change = true;
+        if (phase == "before")
+          cancel.requested = true;
+      };
+      ops.after_link = [&](const auto &path) {
+        if (!reached_name_change && !retire_source && path == change.destination)
+          mark_name_change();
+      };
+      ops.after_retire = [&](const auto &path) {
+        if (!reached_name_change && retire_source && path == source)
+          mark_name_change();
+      };
+      // Recovery also syncs this directory. Identify the forward sync by its
+      // published name(s), including a Move across different parent directories.
+      auto is_forward_sync = [&](const fs::path &parent) {
+        if (!reached_name_change || parent != final_parent)
+          return false;
+        if (retire_source)
+          return !fs::exists(source);
+        return fs::exists(change.destination) && files.read(change.destination) == "edited\n";
+      };
+      ops.before = [&](const auto &op, const auto &path) {
+        if (op != "sync" || entered_sync || !is_forward_sync(path))
+          return;
+        entered_sync = true;
+        if (phase == "during" || phase == "sync-failure")
+          cancel.requested = true;
+        if (phase == "sync-failure")
+          throw Error("injected final directory sync failure", 74);
+      };
+      ops.after_sync = [&](const auto &path) {
+        if (entered_sync && !finished_sync && is_forward_sync(path)) {
+          finished_sync = true;
+          if (phase == "after")
+            cancel.requested = true;
+        }
+      };
+      int code = 0;
+      try {
+        publish_native_patch({{{}, earlier, {}, "earlier\n"}, change}, cancel, ops);
+      } catch (const Error &error) {
+        code = error.code;
+        if (phase == "sync-failure") {
+          EXPECT_STREQ(error.what(), "injected final directory sync failure");
+        }
+      }
+      const bool committed = phase == "during" || phase == "after";
+      EXPECT_TRUE(reached_name_change);
+      EXPECT_TRUE(cancel.requested);
+      EXPECT_EQ(entered_sync, phase != "before");
+      EXPECT_EQ(finished_sync, committed);
+      EXPECT_EQ(code, committed ? 0 : phase == "before" ? 130 : 74);
+      EXPECT_EQ(fs::exists(earlier), committed);
+      if (committed && !change.destination.empty()) {
+        EXPECT_EQ(files.read(change.destination), "edited\n");
+      } else if (change.destination != change.source && !change.destination.empty()) {
+        EXPECT_FALSE(fs::exists(change.destination));
+      }
+      if (!committed && !change.source.empty()) {
+        EXPECT_EQ(files.read(source), "original\n");
+      } else if (committed && retire_source) {
+        EXPECT_FALSE(fs::exists(source));
+      }
+    }
+  }
+}
+
+TEST(PatchPublication, RecoveryDiagnosticIdentifiesTheFailedRestorationStep) {
+  for (std::string step : {"link", "verify", "sync"}) {
+    SCOPED_TRACE(step);
+    TempDirectory dir;
+    NativeFileSystem files;
+    const auto path = dir.root / "file";
+    files.atomic_write(path, "original\n", true);
+    ControlledPatchOps ops;
+    int attempts = 0;
+    bool linked = false, failed_sync = false;
+    ops.before = [&](const auto &op, const auto &to) {
+      if (op == "link" && to == path && ++attempts == 1) {
+        EXPECT_FALSE(fs::exists(path));
+        if (step == "link")
+          files.atomic_write(path, "independent\n");
+        throw Error("injected publication failure", 73);
+      }
+      if (op == "sync" && linked && step == "sync") {
+        EXPECT_EQ(to, path.parent_path());
+        failed_sync = true;
+        throw Error("injected directory sync failure");
+      }
+    };
+    ops.after_link = [&](const auto &to) {
+      if (to == path) {
+        linked = true;
+        EXPECT_TRUE(fs::equivalent(to, ops.last_capture));
+        if (step == "verify")
+          files.atomic_write(path, "independent\n");
+      }
+    };
+    try {
+      publish_native_patch({move_file(path, path)}, Cancellation{}, ops);
+      FAIL() << "expected publication failure";
+    } catch (const Error &error) {
+      EXPECT_EQ(error.code, 73);
+      const char *context = step == "link" ? "Could not link captured file at "
+                            : step == "verify"
+                                ? "Could not verify restored link at "
+                                : "Could not sync directory after restoring link at ";
+      const std::string message = error.what();
+      EXPECT_NE(message.find("injected publication failure"), std::string::npos) << message;
+      ASSERT_FALSE(ops.last_capture.empty());
+      EXPECT_NE(message.find(context + path.string() + "; retained at " +
+                             ops.last_capture.string() + ": "),
+                std::string::npos)
+          << message;
+    }
+    EXPECT_EQ(attempts, 2);
+    EXPECT_EQ(linked, step != "link");
+    EXPECT_EQ(failed_sync, step == "sync");
+    EXPECT_EQ(files.read(ops.last_capture), "original\n");
+    EXPECT_EQ(permissions(ops.last_capture), 0600);
+    EXPECT_EQ(fs::equivalent(path, ops.last_capture), step == "sync");
+    EXPECT_EQ(files.read(path), step == "sync" ? "original\n" : "independent\n");
+  }
+}
+
+TEST(PatchPublication, CancellationAfterAnIntermediateSyncRestoresTheEarlierWrite) {
+  TempDirectory dir;
+  NativeFileSystem files;
+  const auto first = dir.root / "first", next = dir.root / "next";
+  ControlledPatchOps ops;
+  Cancellation cancel;
+  bool first_synced = false, next_attempted = false;
+  ops.after_sync = [&](const auto &path) {
+    if (path == dir.root && fs::exists(first) && !first_synced) {
+      EXPECT_EQ(files.read(first), "first\n");
+      first_synced = true;
+      cancel.requested = true;
+    }
+  };
+  ops.before = [&](const auto &op, const auto &path) {
+    if (op == "link" && path == next)
+      next_attempted = true;
+  };
+  try {
+    publish_native_patch({{{}, first, {}, "first\n"}, {{}, next, {}, "next\n"}}, cancel, ops);
+    FAIL() << "expected cancellation";
+  } catch (const Error &error) {
+    EXPECT_EQ(error.code, 130);
+  }
+  EXPECT_TRUE(first_synced);
+  EXPECT_FALSE(next_attempted);
+  EXPECT_FALSE(fs::exists(first));
+  EXPECT_FALSE(fs::exists(next));
 }
 
 TEST(PatchPublication, RollbackConflictPreservesCancellationStatus) {

@@ -822,7 +822,8 @@ RunResult Agent::run_impl(Session &session, const std::string &prompt, const Can
           result = tools_.execute(call, cancel);
         Message tool;
         tool.role = "tool";
-        tool.message_id = unique_id();
+        tool.message_id = result.message_id.empty() ? unique_id() : std::move(result.message_id);
+        tool.result_file = std::move(result.result_file);
         tool.tool_call_id = call.id;
         tool.images = result.images;
         auto metadata = result.metadata;
@@ -850,6 +851,7 @@ RunResult Agent::run_impl(Session &session, const std::string &prompt, const Can
         emit({{"type", "item.completed"}, {"item", item}});
         if (result.failure_after_completion)
           std::rethrow_exception(result.failure_after_completion);
+        cancel.check();
         if (result.metadata.contains("hook_stop"))
           throw HookFailure("Stopped by control hook: " +
                             result.metadata.at("hook_stop").get<std::string>());
