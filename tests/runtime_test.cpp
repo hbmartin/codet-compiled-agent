@@ -607,7 +607,7 @@ TEST_F(PatchReceipt, SuccessfulFinalSyncIsJournaledBeforePendingCancellation) {
   ASSERT_EQ(session.messages.back().tool_call_id, "patch-once");
   const auto receipt = Json::parse(session.messages.back().text);
   EXPECT_FALSE(receipt.at("is_error"));
-  EXPECT_TRUE(receipt.at("metadata").at("action_completed"));
+  EXPECT_EQ(receipt.at("metadata").at("paths"), Json::array({target.string()}));
   EXPECT_THAT(receipt.at("content").get<std::string>(), HasSubstr("Applied 1"));
   Tools tools(config, patch_files, jobs, http, clock);
   EXPECT_THAT(resume(reopened, session, tools), HasSubstr("Applied 1"));

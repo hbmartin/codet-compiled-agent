@@ -1648,7 +1648,7 @@ ToolResult Tools::execute_inner(const ToolCall &call, const PermissionRequest &r
     files_.publish_patch(changes, cancel);
     return {"Applied " + std::to_string(affected.size()) + " file change(s)",
             false,
-            {{"paths", affected}, {"action_completed", true}}};
+            {{"paths", affected}}};
   }
 
   if (definition->handler == ToolHandler::exec || definition->handler == ToolHandler::stdin_write) {

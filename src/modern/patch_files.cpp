@@ -71,9 +71,9 @@ struct PatchMetadata {
   bool matches(const PatchMetadata &observed) const {
     if (listed && (!observed.listed || values.size() != observed.values.size()))
       return false;
-    for (const auto &[name, expected] : values) {
-      const auto it = observed.values.find(name);
-      if (it == observed.values.end() || (expected && expected != it->second))
+    for (const auto &entry : values) {
+      const auto it = observed.values.find(entry.first);
+      if (it == observed.values.end() || (entry.second && entry.second != it->second))
         return false;
     }
     return true;
