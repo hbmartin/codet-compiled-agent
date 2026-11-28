@@ -270,17 +270,34 @@ void create_parents(const fs::path &parent, const PatchFileOps &ops) {
   throw std::system_error(reason, std::generic_category(),
                           std::string(message) + " " + path.string());
 }
-#endif
 
+ssize_t list_attributes(int fd, char *buffer, size_t size) {
 #ifdef __APPLE__
+  return ::flistxattr(fd, buffer, size, 0);
+#else
+  return ::flistxattr(fd, buffer, size);
+#endif
+}
+ssize_t get_attribute(int fd, const char *name, void *buffer, size_t size) {
+#ifdef __APPLE__
+  return ::fgetxattr(fd, name, buffer, size, 0, 0);
+#else
+  return ::fgetxattr(fd, name, buffer, size);
+#endif
+}
+
 size_t attr_size(int fd, const std::string &name, const fs::path &path) {
-  const auto n = ::fgetxattr(fd, name.c_str(), nullptr, 0, 0, 0);
+  const auto n = get_attribute(fd, name.c_str(), nullptr, 0);
   if (n < 0)
     metadata_error("Read patch attribute in", path, errno);
   return static_cast<size_t>(n);
 }
 std::set<std::string> attr_names(int fd, const fs::path &path) {
-  const auto n = ::flistxattr(fd, nullptr, 0, 0);
+  const auto n = list_attributes(fd, nullptr, 0);
+#ifdef __linux__
+  if (n < 0 && errno == EOPNOTSUPP)
+    return {};
+#endif
   if (n < 0)
     metadata_error("Enumerate patch attributes in", path, errno);
   if (n > ssize_t{1024} * 1024)
@@ -288,7 +305,7 @@ std::set<std::string> attr_names(int fd, const fs::path &path) {
   if (!n)
     return {};
   std::string names(static_cast<size_t>(n), '\0');
-  const auto got = ::flistxattr(fd, names.data(), names.size(), 0);
+  const auto got = list_attributes(fd, names.data(), names.size());
   if (got != n)
     metadata_error("Cannot verify attribute list:", path, got < 0 ? errno : ERANGE);
   std::set<std::string> result;
@@ -306,11 +323,13 @@ std::string attribute(int fd, const std::string &name, const fs::path &path) {
   if (n > size_t{1024} * 1024)
     metadata_error("Attribute too large to preserve:", path, E2BIG);
   std::string value(n, '\0');
-  const auto got = ::fgetxattr(fd, name.c_str(), value.data(), n, 0, 0);
+  const auto got = get_attribute(fd, name.c_str(), value.data(), n);
   if (got != static_cast<ssize_t>(n))
     metadata_error("Cannot read attribute:", path, got < 0 ? errno : ERANGE);
   return value;
 }
+#endif
+#ifdef __APPLE__
 std::string acl_text(int fd, const fs::path &path) {
   const auto acl = ::acl_get_fd(fd);
   if (!acl) {
@@ -374,6 +393,59 @@ std::string fork_digest(const fs::path &source, const Cancellation &cancel) {
 }
 #elif defined(__linux__)
 constexpr char access_acl[] = "system.posix_acl_access";
+constexpr char selinux_label[] = "security.selinux";
+
+bool application_attribute(const std::string &name) {
+  return name.size() > 5 && name.compare(0, 5, "user.") == 0;
+}
+
+void preserve_linux_attributes(const fs::path &source, int source_fd, const fs::path &staged,
+                               int staged_fd, const Cancellation &cancel) {
+  const auto names = attr_names(source_fd, source);
+  const auto inherited = attr_names(staged_fd, staged);
+  // The private stage may already carry the read-only mode of a source assigned
+  // user attributes before it became read-only. Restore its mode before copying the ACL.
+  const bool writes_user_attrs =
+      std::any_of(names.begin(), names.end(), application_attribute) ||
+      std::any_of(inherited.begin(), inherited.end(), application_attribute);
+  struct stat status {};
+  if (writes_user_attrs && ::fstat(staged_fd, &status) < 0)
+    io_error("Inspect staged attribute permissions on", staged);
+  const bool needs_write = writes_user_attrs && !(status.st_mode & S_IWUSR);
+  if (needs_write && ::fchmod(staged_fd, (status.st_mode & 0777) | S_IWUSR) < 0)
+    io_error("Prepare staged attribute permissions on", staged);
+  for (const auto &name : names) {
+    cancel.check();
+    // ACLs are copied separately. Leave SELinux labels to the kernel. The
+    // staged snapshot must match the source, including the presence and value of its label.
+    if (name == access_acl || name == selinux_label)
+      continue;
+    if (!application_attribute(name))
+      throw Error("Cannot preserve attribute on edited file: " + source.string() + " (" + name +
+                  ")");
+    const auto value = attribute(source_fd, name, source);
+    if (::fsetxattr(staged_fd, name.c_str(), value.data(), value.size(), 0) < 0) {
+      const int error = errno;
+      throw std::system_error(error, std::generic_category(),
+                              "Cannot copy " + name + " to " + staged.string());
+    }
+  }
+  for (const auto &name : inherited) {
+    cancel.check();
+    if (name == access_acl || name == selinux_label || names.count(name))
+      continue;
+    if (!application_attribute(name))
+      throw Error("Unexpected protected attribute on staged file: " + staged.string() + " (" +
+                  name + ")");
+    if (::fremovexattr(staged_fd, name.c_str()) < 0) {
+      const int error = errno;
+      throw std::system_error(error, std::generic_category(),
+                              "Cannot remove inherited " + name + " from " + staged.string());
+    }
+  }
+  if (needs_write && ::fchmod(staged_fd, status.st_mode & 0777) < 0)
+    io_error("Restore staged attribute permissions on", staged);
+}
 
 std::optional<std::string> linux_acl(int fd, const fs::path &path) {
   const auto size = ::fgetxattr(fd, access_acl, nullptr, 0);
@@ -426,7 +498,7 @@ PatchMetadata read_metadata(const PatchFileOps &ops, const fs::path &path, int f
   cancel.check();
   PatchMetadata result;
   result.values.emplace("", metadata_part(policy, [&] { return ops.read_acl(fd, path); }));
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
   auto names = metadata_part(policy, [&] { return attr_names(fd, path); });
   if (!names) {
     result.listed = false;
@@ -434,13 +506,19 @@ PatchMetadata read_metadata(const PatchFileOps &ops, const fs::path &path, int f
   }
   for (const auto &name : *names) {
     cancel.check();
+#ifdef __linux__
+    if (name == access_acl)
+      continue; // The ACL has its own snapshot entry.
+#endif
     if (policy == MetadataRead::published && expected && !expected->values.count(name) &&
         application_attribute(name))
       continue; // Do not read or adopt an annotating writer's value.
     result.values.emplace(name, metadata_part(policy, [&] {
-                            return name == "com.apple.ResourceFork"
-                                       ? fork_digest(path, cancel)
-                                       : digest(attribute(fd, name, path));
+#ifdef __APPLE__
+                            if (name == "com.apple.ResourceFork")
+                              return fork_digest(path, cancel);
+#endif
+                            return digest(attribute(fd, name, path));
                           }));
   }
 #else
@@ -530,7 +608,11 @@ struct Prepared {
       try {
         ops.preserve_metadata(backup->file, input.fd, staged->file, out.fd, cancel);
       } catch (const std::system_error &error) {
-        throw Error(error.what());
+        throw Error("Preserving metadata for " + src.string() + ": " + error.what());
+      } catch (const Error &error) {
+        if (error.code == 130)
+          throw;
+        throw Error("Preserving metadata for " + src.string() + ": " + error.what(), error.code);
       }
       if (::fstat(out.fd, &created) || created.st_uid != status.st_uid ||
           created.st_gid != status.st_gid || (created.st_mode & 07777) != (status.st_mode & 07777))
@@ -681,6 +763,7 @@ void PatchFileOps::preserve_metadata(const fs::path &source, int source_fd, cons
     io_error("Copy patch ACL to", staged);
 #elif defined(__linux__)
   cancel.check();
+  preserve_linux_attributes(source, source_fd, staged, staged_fd, cancel);
   const auto source_acl = linux_acl(source_fd, source);
   const auto staged_acl = linux_acl(staged_fd, staged);
   if (source_acl != staged_acl) {

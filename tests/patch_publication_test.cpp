@@ -1346,5 +1346,290 @@ TEST(PatchPublication, LinuxAccessAclChangeAtCaptureSurvives) {
   EXPECT_EQ(read_test_acl(src), edited);
   EXPECT_EQ(files.read(src), "original\n");
 }
+
+constexpr char user_binary[] = "user.codet.binary";
+constexpr char user_empty[] = "user.codet.empty";
+constexpr char user_annotation[] = "user.codet.annotation";
+
+std::optional<std::string> linux_test_attribute(const fs::path &file, const char *name) {
+  const auto size = ::getxattr(file.c_str(), name, nullptr, 0);
+  if (size < 0) {
+    if (errno == ENODATA)
+      return std::nullopt;
+    throw Error("Cannot inspect test attribute " + std::string(name) + " on " + file.string());
+  }
+  std::string bytes(static_cast<size_t>(size), '\0');
+  if (::getxattr(file.c_str(), name, bytes.data(), bytes.size()) != size)
+    throw Error("Cannot read test attribute " + std::string(name) + " on " + file.string());
+  return bytes;
+}
+
+std::pair<dev_t, ino_t> linux_test_identity(const fs::path &path) {
+  struct stat status {};
+  if (::lstat(path.c_str(), &status))
+    throw Error("Missing test file: " + path.string());
+  return {status.st_dev, status.st_ino};
+}
+
+class LinuxPatchAttributes : public ::testing::Test {
+protected:
+  TempDirectory dir;
+  NativeFileSystem files;
+  const std::string binary{"a\0b\xff", 4};
+
+  void SetUp() override {
+    const auto probe = dir.root / "probe";
+    files.atomic_write(probe, "");
+    const int rc = ::setxattr(probe.c_str(), user_empty, "", 0, 0);
+    if (rc && errno == EOPNOTSUPP)
+      GTEST_SKIP() << "test filesystem does not support user extended attributes";
+    ASSERT_EQ(rc, 0);
+  }
+};
+
+TEST_F(LinuxPatchAttributes, UpdateAndMovePreserveBinaryAndEmptyValuesAndRestoreTheOriginalInode) {
+  for (bool move : {false, true}) {
+    for (mode_t mode : {0444u, 0644u}) {
+      for (bool rollback : {false, true}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "move=" << move << ", mode=" << mode << ", rollback=" << rollback);
+        TempDirectory batch(dir.root);
+        const auto src = batch.root / "source", dst = move ? batch.root / "moved" : src;
+        const auto late = batch.root / "late";
+        files.atomic_write(src, "original\n");
+        ASSERT_EQ(::setxattr(src.c_str(), user_binary, binary.data(), binary.size(), 0), 0);
+        ASSERT_EQ(::setxattr(src.c_str(), user_empty, "", 0, 0), 0);
+        ASSERT_EQ(::chmod(src.c_str(), mode), 0);
+        const auto original = linux_test_identity(src);
+        const auto verify_edited = [&] {
+          EXPECT_EQ(files.read(dst), "edited\n");
+          EXPECT_EQ(permissions(dst), mode);
+          EXPECT_NE(linux_test_identity(dst), original);
+          EXPECT_EQ(linux_test_attribute(dst, user_binary), binary);
+          EXPECT_EQ(linux_test_attribute(dst, user_empty), std::string{});
+          if (move) {
+            EXPECT_FALSE(fs::exists(src));
+          }
+        };
+        std::vector<PatchChange> changes{move_file(src, dst)};
+        ControlledPatchOps ops;
+        if (rollback) {
+          changes.push_back({{}, late, {}, "later"});
+          bool failed_late = false;
+          ops.before = [&](const auto &op, const auto &path) {
+            if (op == "link" && path == late) {
+              verify_edited();
+              failed_late = true;
+              throw Error("later injected failure");
+            }
+          };
+          EXPECT_THROW(publish_native_patch(changes, Cancellation{}, ops), Error);
+          ASSERT_TRUE(failed_late);
+          EXPECT_EQ(linux_test_identity(src), original);
+          EXPECT_EQ(files.read(src), "original\n");
+          EXPECT_EQ(permissions(src), mode);
+          EXPECT_EQ(linux_test_attribute(src, user_binary), binary);
+          EXPECT_EQ(linux_test_attribute(src, user_empty), std::string{});
+          if (move) {
+            EXPECT_FALSE(fs::exists(dst));
+          }
+        } else {
+          ASSERT_NO_THROW(publish_native_patch(changes, Cancellation{}, ops));
+          verify_edited();
+        }
+      }
+    }
+  }
+}
+
+TEST_F(LinuxPatchAttributes, ConcurrentChangeToAnExistingUserAttributeSurvivesCapture) {
+  const auto src = dir.root / "source";
+  files.atomic_write(src, "original\n");
+  const auto original = linux_test_identity(src);
+  ASSERT_EQ(::setxattr(src.c_str(), user_binary, binary.data(), binary.size(), 0), 0);
+  std::string writer = binary;
+  writer.front() = 'w';
+  bool changed = false;
+  ControlledPatchOps ops;
+  ops.before_retire = [&](const auto &path, const auto &) {
+    if (path == src) {
+      ASSERT_EQ(::setxattr(src.c_str(), user_binary, writer.data(), writer.size(), 0), 0);
+      changed = true;
+    }
+  };
+  EXPECT_THROW(publish_native_patch({move_file(src, src)}, Cancellation{}, ops), Error);
+  ASSERT_TRUE(changed);
+  EXPECT_EQ(linux_test_identity(src), original);
+  EXPECT_EQ(files.read(src), "original\n");
+  EXPECT_EQ(linux_test_attribute(src, user_binary), writer);
+}
+
+TEST_F(LinuxPatchAttributes, UnwritableDestinationAttributeAbortsBeforePublication) {
+  const auto src = dir.root / "source", dst = dir.root / "destination";
+  files.atomic_write(src, "original\n");
+  ASSERT_EQ(::setxattr(src.c_str(), user_binary, binary.data(), binary.size(), 0), 0);
+  const auto original = linux_test_identity(src);
+  struct RejectWrites : PatchFileOps {
+    int destination_fd = -1;
+    void preserve_metadata(const fs::path &source, int source_fd, const fs::path &staged, int,
+                           const Cancellation &cancel) const override {
+      PatchFileOps::preserve_metadata(source, source_fd, staged, destination_fd, cancel);
+    }
+  } ops;
+  // Linux rejects user xattrs on pipes. Use its real fsetxattr failure at the
+  // copy boundary while the publisher owns an ordinary private staged file.
+  int fds[2];
+  ASSERT_EQ(::pipe(fds), 0);
+  ops.destination_fd = fds[1];
+  try {
+    publish_native_patch({move_file(src, dst)}, Cancellation{}, ops);
+    ADD_FAILURE() << "Published despite an attribute write failure";
+  } catch (const Error &error) {
+    EXPECT_NE(std::string(error.what()).find("Cannot copy " + std::string(user_binary)),
+              std::string::npos)
+        << error.what();
+    EXPECT_NE(std::string(error.what()).find(src.string()), std::string::npos);
+  }
+  ::close(fds[0]);
+  ::close(fds[1]);
+  EXPECT_EQ(linux_test_identity(src), original);
+  EXPECT_EQ(linux_test_attribute(src, user_binary), binary);
+  EXPECT_EQ(files.read(src), "original\n");
+  EXPECT_FALSE(fs::exists(dst));
+}
+
+TEST_F(LinuxPatchAttributes, CorruptedStagedUserAttributeFailsBeforePublication) {
+  const auto src = dir.root / "source", dst = dir.root / "destination";
+  files.atomic_write(src, "original\n");
+  const auto original = linux_test_identity(src);
+  ASSERT_EQ(::setxattr(src.c_str(), user_binary, binary.data(), binary.size(), 0), 0);
+  struct Corrupt : ControlledPatchOps {
+    mutable bool corrupted = false;
+    void preserve_metadata(const fs::path &source, int source_fd, const fs::path &staged,
+                           int staged_fd, const Cancellation &cancel) const override {
+      PatchFileOps::preserve_metadata(source, source_fd, staged, staged_fd, cancel);
+      // XATTR_REPLACE requires the native copier to have actually installed the attribute.
+      ASSERT_EQ(::fsetxattr(staged_fd, user_binary, "oops", 4, XATTR_REPLACE), 0);
+      corrupted = true;
+    }
+  } ops;
+  bool linked = false;
+  ops.after_link = [&](const auto &path) { linked |= path == dst; };
+  EXPECT_THROW(publish_native_patch({move_file(src, dst)}, Cancellation{}, ops), Error);
+  ASSERT_TRUE(ops.corrupted);
+  EXPECT_FALSE(linked);
+  EXPECT_FALSE(fs::exists(dst));
+  EXPECT_EQ(linux_test_identity(src), original);
+  EXPECT_EQ(files.read(src), "original\n");
+  EXPECT_EQ(linux_test_attribute(src, user_binary), binary);
+}
+
+TEST_F(LinuxPatchAttributes, NewAnnotationSurvivesForwardAddOrUpdateAndAFailedBatch) {
+  for (bool add : {false, true}) {
+    for (bool rollback : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "add=" << add << ", rollback=" << rollback);
+      TempDirectory batch(dir.root);
+      const auto dst = batch.root / "item", late = batch.root / "late";
+      if (!add)
+        files.atomic_write(dst, "original\n");
+      const auto change = add ? PatchChange{{}, dst, {}, "edited\n"} : move_file(dst, dst);
+      std::vector<PatchChange> changes{change};
+      ControlledPatchOps ops;
+      bool annotated = false, failed_late = false, displaced = false;
+      ops.after_link = [&](const auto &path) {
+        if (path == dst && !annotated) {
+          ASSERT_EQ(
+              ::setxattr(dst.c_str(), user_annotation, binary.data(), binary.size(), XATTR_CREATE),
+              0);
+          annotated = true;
+        }
+      };
+      ops.before_retire = [&](const auto &path, const auto &) {
+        displaced |= annotated && path == dst;
+      };
+      if (rollback) {
+        changes.push_back({{}, late, {}, "later"});
+        ops.before = [&](const auto &op, const auto &path) {
+          if (op == "link" && path == late) {
+            EXPECT_EQ(files.read(dst), "edited\n");
+            EXPECT_EQ(linux_test_attribute(dst, user_annotation), binary);
+            failed_late = true;
+            throw Error("later injected failure");
+          }
+        };
+        EXPECT_THROW(publish_native_patch(changes, Cancellation{}, ops), IncompletePatchRollback);
+        EXPECT_TRUE(failed_late);
+      } else {
+        ASSERT_NO_THROW(publish_native_patch(changes, Cancellation{}, ops));
+      }
+      EXPECT_TRUE(annotated);
+      EXPECT_FALSE(displaced);
+      EXPECT_EQ(files.read(dst), "edited\n");
+      EXPECT_EQ(linux_test_attribute(dst, user_annotation), binary);
+    }
+  }
+}
+
+TEST_F(LinuxPatchAttributes, AnnotationOnPublishedMoveLeavesTheSourceInPlace) {
+  const auto src = dir.root / "source", dst = dir.root / "destination";
+  files.atomic_write(src, "original\n");
+  const auto original = linux_test_identity(src);
+  ControlledPatchOps ops;
+  bool annotated = false, retired_source = false;
+  ops.after_link = [&](const auto &path) {
+    if (path == dst && !annotated) {
+      ASSERT_EQ(
+          ::setxattr(dst.c_str(), user_annotation, binary.data(), binary.size(), XATTR_CREATE), 0);
+      annotated = true;
+    }
+  };
+  ops.before_retire = [&](const auto &path, const auto &) { retired_source |= path == src; };
+  EXPECT_THROW(publish_native_patch({move_file(src, dst)}, Cancellation{}, ops), Error);
+  ASSERT_TRUE(annotated);
+  EXPECT_FALSE(retired_source);
+  EXPECT_EQ(linux_test_identity(src), original);
+  EXPECT_EQ(files.read(src), "original\n");
+  EXPECT_EQ(files.read(dst), "edited\n");
+  EXPECT_EQ(linux_test_attribute(dst, user_annotation), binary);
+}
+
+TEST(PatchPublication, LinuxRefusesToEditAFileWithCapabilityMetadata) {
+  TempDirectory dir;
+  NativeFileSystem files;
+  const auto src = dir.root / "source", dst = dir.root / "moved";
+  files.atomic_write(src, "original\n", true);
+  ASSERT_EQ(permissions(src) & 0111, 0);
+  // Linux VFS capability xattr revision 2, both capability sets and all flags zero.
+  // A non-executable text fixture needs only the presence of this attribute.
+  std::array<unsigned char, 20> inert{};
+  inert[3] = 2;
+  constexpr char capability[] = "security.capability";
+  const int rc = ::setxattr(src.c_str(), capability, inert.data(), inert.size(), 0);
+  if (rc && (errno == EPERM || errno == EACCES || errno == EOPNOTSUPP))
+    GTEST_SKIP() << "test requires file capability xattrs and permission to set one";
+  ASSERT_EQ(rc, 0);
+  const auto original = linux_test_identity(src);
+  const auto expected = linux_test_attribute(src, capability);
+  ASSERT_TRUE(expected.has_value());
+  for (const auto &target : {src, dst}) {
+    ControlledPatchOps ops;
+    bool published = false, retired = false;
+    ops.after_link = [&](const auto &path) { published |= path == target; };
+    ops.before_retire = [&](const auto &, const auto &) { retired = true; };
+    try {
+      publish_native_patch({move_file(src, target)}, Cancellation{}, ops);
+      FAIL() << "edited a capability-bearing file";
+    } catch (const Error &error) {
+      EXPECT_NE(std::string(error.what()).find(capability), std::string::npos);
+      EXPECT_NE(std::string(error.what()).find(src.string()), std::string::npos);
+    }
+    EXPECT_FALSE(published);
+    EXPECT_FALSE(retired);
+    EXPECT_EQ(linux_test_identity(src), original);
+    EXPECT_EQ(files.read(src), "original\n");
+    EXPECT_EQ(linux_test_attribute(src, capability), expected);
+    EXPECT_FALSE(fs::exists(dst));
+  }
+}
 #endif
 } // namespace
