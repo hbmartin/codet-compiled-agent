@@ -1,4 +1,5 @@
 #include "codet/core.hpp"
+#include "codet/detail/directory_sync.hpp"
 #include "codet/detail/input_limits.hpp"
 #include "codet/detail/native_output.hpp"
 #include "codet/detail/tls_trust.hpp"
@@ -1203,14 +1204,25 @@ void FileSystem::atomic_stream(const fs::path &p,
   produce([&](const std::string &chunk) { text += chunk; });
   atomic_write(p, text, private_file);
 }
-void FileSystem::sync_directory(const fs::path &path) const {
+void detail::sync_directory(const fs::path &path, const DirectorySyncOps &ops) {
+  const auto failure = [&](const char *operation, int error) {
+    return Error(std::string(operation) + ": " + path.string() + ": " + std::strerror(error));
+  };
   Fd dir(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK));
   if (dir.n < 0)
-    throw Error(system_error("Cannot open directory for synchronization: " + path.string()));
+    throw failure("Cannot open directory for synchronization", errno);
+  if (ops.set_cloexec(dir.n) < 0)
+    throw failure("Cannot set close-on-exec on directory (fcntl)", errno);
   struct stat info {};
-  if (::fcntl(dir.n, F_SETFD, FD_CLOEXEC) || ::fstat(dir.n, &info) || !S_ISDIR(info.st_mode) ||
-      ::fsync(dir.n))
-    throw Error("Cannot synchronize directory: " + path.string());
+  if (ops.stat_fd(dir.n, &info) < 0)
+    throw failure("Cannot inspect directory for synchronization (fstat)", errno);
+  if (!S_ISDIR(info.st_mode))
+    throw Error("Cannot synchronize a non-directory: " + path.string());
+  if (ops.sync_fd(dir.n) < 0)
+    throw failure("Cannot synchronize directory (fsync)", errno);
+}
+void FileSystem::sync_directory(const fs::path &path) const {
+  detail::sync_directory(path, {});
 }
 void NativeFileSystem::atomic_write(const fs::path &p, const std::string &text, bool private_file) {
   atomic_stream(p, [&](const Writer &write) { write(text); }, private_file);

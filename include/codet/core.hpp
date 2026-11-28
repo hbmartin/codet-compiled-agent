@@ -562,7 +562,9 @@ struct ToolResult {
         preview(std::move(output)), capture(std::move(store)) {}
   std::shared_ptr<const OutputSnapshot> preview = {};
   std::shared_ptr<OutputCapture> capture = {};
-  // Transient: the agent journals the completed result before propagating this failure.
+  // Identity and relative reference when the full message was archived before journaling.
+  std::string message_id, result_file;
+  // Transient: the agent journals the outcome before propagating this failure.
   std::exception_ptr failure_after_completion;
 };
 class Interaction;

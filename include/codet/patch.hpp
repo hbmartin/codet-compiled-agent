@@ -1,6 +1,9 @@
 #pragma once
 #include "codet/core.hpp"
 namespace codet {
+struct IncompletePatchRollback : Error {
+  using Error::Error;
+};
 // An empty source denotes a create; an empty destination denotes a delete.
 // A distinct source and destination form one move throughout publication and rollback.
 struct PatchChange {
@@ -12,6 +15,8 @@ struct PatchFileOps {
   virtual void link_exclusive(const fs::path &from, const fs::path &to) const;
   virtual void retire(const fs::path &from, const fs::path &private_name) const;
   virtual void sync_directory(const fs::path &) const;
+  // Empty means no ACL. Read failures retain their errno in a std::system_error.
+  virtual std::string read_acl(int fd, const fs::path &path) const;
   virtual void preserve_metadata(const fs::path &source, int source_fd, const fs::path &staged,
                                  int staged_fd, const Cancellation &) const;
 };
