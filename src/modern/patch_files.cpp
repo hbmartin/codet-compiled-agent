@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdint>
 #include <cstring>
 #include <fcntl.h>
 #include <string_view>
@@ -61,7 +62,7 @@ bool same_identity(const struct stat &a, const struct stat &b) {
   return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
 }
 
-enum class MetadataRead { strict, deletion, published };
+enum class MetadataRead : std::uint8_t { strict, deletion, published };
 struct PatchMetadata {
   // The empty key denotes the ACL. A present key with no value is known by
   // name, but its value could not be read under the Delete policy.
@@ -99,7 +100,7 @@ bool same_version(const struct stat &a, const struct stat &b, bool check_ctime =
           (changed_a.tv_sec == changed_b.tv_sec && changed_a.tv_nsec == changed_b.tv_nsec));
 }
 
-enum class VersionCheck { unchanged, namespace_change, rollback_destination };
+enum class VersionCheck : std::uint8_t { unchanged, namespace_change, rollback_destination };
 
 struct FileVersion {
   struct stat status {};
