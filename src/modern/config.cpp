@@ -107,28 +107,49 @@ void secure_home(const fs::path &home) {
 }
 class CredentialLock {
   int fd_;
+  bool acquired_ = false;
 
 public:
   explicit CredentialLock(const fs::path &home) {
     secure_home(home);
-    fd_ = ::open((home / "auth.lock").c_str(), O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK, 0600);
+    int flags = O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    fd_ = ::open((home / "auth.lock").c_str(), flags, 0600);
     if (fd_ < 0)
       throw Error("Cannot open credential lock");
+    int result;
+    do {
+      result = ::fcntl(fd_, F_SETFD, FD_CLOEXEC);
+    } while (result < 0 && errno == EINTR);
+    if (result < 0) {
+      const int failure = errno;
+      ::close(fd_);
+      throw Error("Cannot protect credential lock descriptor: " +
+                  std::string(std::strerror(failure)));
+    }
   }
   CredentialLock(const CredentialLock &) = delete;
   CredentialLock &operator=(const CredentialLock &) = delete;
   ~CredentialLock() {
+    if (acquired_) {
+      while (::flock(fd_, LOCK_UN) < 0 && errno == EINTR) {
+      }
+    }
     ::close(fd_);
   }
-  void acquire(Clock &clock, const Cancellation &cancel) const {
+  void acquire(Clock &clock, const Cancellation &cancel) {
     struct stat info {};
     if (::fstat(fd_, &info) || !S_ISREG(info.st_mode) || info.st_uid != ::geteuid() ||
-        ::fcntl(fd_, F_SETFD, FD_CLOEXEC) < 0 || ::fchmod(fd_, 0600))
+        ::fchmod(fd_, 0600))
       throw Error("Cannot protect private credential lock");
     for (;;) {
       cancel.check();
-      if (::flock(fd_, LOCK_EX | LOCK_NB) == 0)
+      if (::flock(fd_, LOCK_EX | LOCK_NB) == 0) {
+        acquired_ = true;
         return;
+      }
       const int error = errno;
       if (error == EINTR)
         continue;

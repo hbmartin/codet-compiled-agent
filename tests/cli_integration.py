@@ -273,6 +273,33 @@ class CliTests(unittest.TestCase):
             self.tmp.cleanup()
     def run_cli(self,*args,input=''):
         return subprocess.run([BIN,'-C',str(self.workspace),*args],input=input,text=True,capture_output=True,env=self.env,timeout=15)
+
+    def test_headless_prompt_accepts_closed_stdin_but_rejects_read_errors(self):
+        def closed_stdin(*args):
+            return subprocess.run(['/bin/sh', '-c', 'exec 0<&-; exec "$@"', 'closed-stdin',
+                                   BIN, '-C', str(self.workspace), *args],
+                                  text=True, capture_output=True, env=self.env, timeout=10)
+
+        prompt = 'Prompt with stdin closed'
+        result = closed_stdin('exec', '--ephemeral', prompt)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.server.requests), 1)
+        self.assertEqual(self.server.requests[0]['body']['messages'][-1]['content'], prompt)
+        descriptor = os.open(self.workspace, os.O_RDONLY)
+        try:
+            result = subprocess.run([BIN, '-C', str(self.workspace), 'exec', '--ephemeral', prompt],
+                                    stdin=descriptor, text=True, capture_output=True,
+                                    env=self.env, timeout=10)
+        finally:
+            os.close(descriptor)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Cannot read stdin', result.stderr)
+        self.assertEqual(len(self.server.requests), 1)
+        login = closed_stdin('login', '--with-api-key')
+        self.assertNotEqual(login.returncode, 0)
+        self.assertIn('Cannot read stdin', login.stderr)
+        self.assertFalse((self.home / 'auth.json').exists())
+
     def assert_selected_tls_trust(self,server,flags):
         self.env.pop('CODET_CA_BUNDLE',None)
         denied=self.run_cli(*flags)
@@ -1439,6 +1466,37 @@ class CliTests(unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
 
+    def test_new_curses_waits_for_fresh_yes_after_multipage_review(self):
+        import fcntl
+        import sqlite3
+        import struct
+        import termios
+
+        with self.background_shell_cli('curses', [BIN]) as (master, child):
+            def wait_for(marker):
+                received = bytearray()
+                collect_pty(self, master, received, lambda: marker in received)
+
+            wait_for(b'codet>')
+            os.write(master, b'fixture-capture-background-pid\n')
+            wait_for(b'fixture done')
+            pid = int((self.workspace / 'job.pid').read_text())
+            fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 6, 24, 0, 0))
+            child.send_signal(signal.SIGWINCH)
+            os.write(master, b'/new\n')
+            wait_for(b'Read all pages')
+            os.write(master, b'yes\n ')
+            wait_for(b'Approve? [y/N]')
+            with contextlib.closing(sqlite3.connect(self.home / 'state.sqlite3')) as db:
+                before = db.execute('SELECT id FROM sessions').fetchall()
+                self.assertEqual(len(before), 1)
+                os.kill(pid, 0)
+                os.write(master, b'yes\n')
+                collect_pty(self, master, bytearray(), lambda: db.execute(
+                    'SELECT count(*) FROM sessions').fetchone()[0] == 2)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+
     def test_new_confirms_and_reaps_jobs_in_both_terminals(self):
         import signal
         import sqlite3
@@ -1452,6 +1510,11 @@ class CliTests(unittest.TestCase):
                                 lambda: all(marker in received for marker in markers))
                 def type_line(text, master=master):
                     os.write(master, text + b'\n')
+                def wait_for_useful_confirmation(mode=mode, wait_for=wait_for):
+                    if mode == 'line':
+                        wait_for(b'live shell job', b'Approve? [y/N]')
+                    else:
+                        wait_for(b'Approve? [y/N]')
                 wait_for(b'codet>')
                 type_line(b'fixture-capture-background-pid')
                 wait_for(b'fixture done')
@@ -1472,14 +1535,24 @@ class CliTests(unittest.TestCase):
                     self.assertEqual(db.execute('SELECT count(*) FROM sessions').fetchone()[0], before)
                     os.kill(pid, 0)
                     type_line(b'/new')
-                    wait_for(b'Approve? [y/N]')
+                    wait_for_useful_confirmation()
                     type_line(b'no')
-                    # Curses may redraw the earlier cancellation from its transcript.
-                    wait_for(b'[Approval denied]' if mode == 'curses' else b'Kept the current conversation')
+                    # The denial frame precedes the main-loop decision. Keep bytes from the
+                    # same read and require the distinct acknowledgment after this denial.
+                    received = bytearray()
+                    acknowledgment = b'Kept the current conversation. Job stop declined.'
+                    denial = b'[Approval denied]'
+                    if mode == 'curses':
+                        def acknowledged(received=received, denial=denial, acknowledgment=acknowledgment):
+                            offset = received.find(denial)
+                            return offset >= 0 and acknowledgment in received[offset + len(denial):]
+                        collect_pty(self, master, received, acknowledged)
+                    else:
+                        wait_for(acknowledgment)
                     self.assertEqual(db.execute('SELECT count(*) FROM sessions').fetchone()[0], before)
                     os.kill(pid, 0)
                     type_line(b'/new')
-                    wait_for(b'Approve? [y/N]')
+                    wait_for_useful_confirmation()
                     type_line(b'yes')
                     wait_for(b'Started ')
                     wait_for_count(before + 1)
@@ -1491,7 +1564,7 @@ class CliTests(unittest.TestCase):
                     type_line(b'fixture-capture-background-pid')
                     wait_for(b'fixture done')
                     type_line(b'/new')
-                    wait_for(b'Approve? [y/N]')
+                    wait_for_useful_confirmation()
                     release.touch()
                     # Wait for the actual command to finish while confirmation is open.
                     deadline = time.monotonic() + 5

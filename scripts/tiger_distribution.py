@@ -8,8 +8,11 @@ import os
 import re
 import shutil
 import ssl
+import stat
+import sys
 import tarfile
 import tempfile
+import time
 from pathlib import Path
 
 from dependency_paths import dependency_root
@@ -206,12 +209,87 @@ def replace_link(scratch, destination, target):
     sync_path(destination.parent)
 
 
+GENERATION_GRACE = 7 * 24 * 60 * 60
+
+
+def selected_generation(store, pointer):
+    if pointer.is_symlink():
+        digest = os.readlink(pointer)
+        if re.fullmatch(r"[0-9a-f]{64}", digest):
+            generation = store / digest
+            if generation.is_dir() and not generation.is_symlink():
+                return digest
+        raise ValueError("Invalid archive generation pointer: " + str(pointer))
+    if pointer.exists():
+        raise ValueError("Invalid archive generation pointer: " + str(pointer))
+    return None
+
+
+def archive_generation(path, name):
+    if not re.fullmatch(r"[0-9a-f]{64}", path.name):
+        return False
+    archive, checksum = path / name, path / (name + ".sha256")
+    expected = (path.name + "  " + name + "\n").encode()
+    if {item.name for item in path.iterdir()} != {archive.name, checksum.name}:
+        return False
+    checksum_status = checksum.lstat()
+    return (stat.S_ISREG(archive.lstat().st_mode)
+            and stat.S_ISREG(checksum_status.st_mode)
+            and checksum_status.st_size == len(expected)
+            and checksum.read_bytes() == expected)
+
+
+def update_previous(store, previous, scratch, name, old):
+    prior = selected_generation(store, previous)
+    if prior == old:
+        return
+    # Readers may still be opening the pair. Start grace when a generation
+    # leaves the protected pair. On adoption, the earlier selections are unknown.
+    candidates = [store / prior] if prior else list(store.iterdir())
+    now = time.time()
+    for path in candidates:
+        if (path.name != old and stat.S_ISDIR(path.lstat().st_mode)
+                and archive_generation(path, name)):
+            os.utime(path, (now, now), follow_symlinks=False)
+            sync_path(path)
+    replace_link(scratch, previous, old)
+
+
+def prune_archive_store(store, name, current, previous):
+    # Equal pointers mean a prior process stopped between the two updates.
+    # Keep every generation until a later switch establishes a distinct pair.
+    prune_generations = previous is not None and previous != current
+    now = time.time()
+    removed = False
+    try:
+        for path in store.iterdir():
+            try:
+                status = path.lstat()
+                if not stat.S_ISDIR(status.st_mode) or now - status.st_mtime < GENERATION_GRACE:
+                    continue
+                stage = path.name.startswith(".stage-")
+                if not stage and (not prune_generations or path.name in (current, previous)
+                                  or not archive_generation(path, name)):
+                    continue
+                shutil.rmtree(path)
+                removed = True
+            except OSError as error:
+                print(f"Could not prune Tiger archive entry {path}: {error}", file=sys.stderr)
+        if removed:
+            sync_path(store)
+    except OSError as error:
+        print(f"Could not prune Tiger archive store {store}: {error}", file=sys.stderr)
+
+
 def publish_archive(staged, final):
     """Pin each complete pair by digest and switch readers with one rename."""
     store = final.parent / ("." + final.name + ".generations")
     store.mkdir(exist_ok=True)
+    if store.is_symlink():
+        raise ValueError("Invalid archive generation store: " + str(store))
     sync_path(final.parent)
     current = store / "current"
+    previous = store / "previous"
     checksum = final.with_name(final.name + ".sha256")
     public = (final, checksum)
     with (store / "publish.lock").open("a+b") as lock:
@@ -222,12 +300,7 @@ def publish_archive(staged, final):
                 target = store.name + "/current/" + path.name
                 if path.is_symlink() and os.readlink(path) != target:
                     raise ValueError("Unexpected archive publication link: " + str(path))
-            if current.is_symlink():
-                old = os.readlink(current)
-                if not re.fullmatch("[0-9a-f]{64}", old) or not (store / old).is_dir():
-                    raise ValueError("Invalid current archive generation")
-            elif current.exists():
-                raise ValueError("Invalid archive generation pointer")
+            old = selected_generation(store, current)
             # A crash during adoption can leave one alias and one flat file. Both
             # must still describe the same old generation before conversion resumes.
             flat = [path for path in public if path.exists() and not path.is_symlink()]
@@ -246,5 +319,13 @@ def publish_archive(staged, final):
             for path in public:
                 if not path.is_symlink():
                     replace_link(scratch, path, store.name + "/current/" + path.name)
-            if not current.is_symlink() or os.readlink(current) != new:
+            if old != new:
+                if old is not None:
+                    update_previous(store, previous, scratch, final.name, old)
                 replace_link(scratch, current, new)
+        try:
+            prior = selected_generation(store, previous)
+        except (OSError, ValueError) as error:
+            print(f"Could not prune Tiger archive generations: {error}", file=sys.stderr)
+            prior = None
+        prune_archive_store(store, final.name, new, prior)

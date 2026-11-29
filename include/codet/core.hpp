@@ -682,6 +682,9 @@ public:
   Json capabilities() const;
   HookOutcome run_hooks(const std::string &, const Json &, const Cancellation &, int budget_ms = 0,
                         DiagnosticBuffer *diagnostics = nullptr);
+
+private:
+  bool has_post_tool_use_hook(const std::string &tool_name) const;
 };
 using EventSink = std::function<void(const Json &)>;
 struct RunResult {

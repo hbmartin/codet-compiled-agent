@@ -1181,10 +1181,12 @@ ToolResult Tools::execute(const ToolCall &call, const Cancellation &cancel) {
                          .text;
     try {
       HookOutcome post;
-      if (!(call.name == "apply_patch" && cancel.requested) &&
-          !result.metadata.value("already_completed", false) &&
-          !((call.name == "exec_command" || call.name == "write_stdin") &&
-            result.metadata.contains("session_id")))
+      if (call.name == "apply_patch" && cancel.requested) {
+        if (has_post_tool_use_hook(definition->hook_name))
+          result.metadata["post_tool_use_skipped"] = true;
+      } else if (!result.metadata.value("already_completed", false) &&
+                 !((call.name == "exec_command" || call.name == "write_stdin") &&
+                   result.metadata.contains("session_id")))
         post = run_hooks("PostToolUse",
                          {{"hook_event_name", "PostToolUse"},
                           {"tool_name", definition->hook_name},
@@ -1275,6 +1277,8 @@ ToolResult Tools::execute(const ToolCall &call, const Cancellation &cancel) {
         error.what(), true, {{"action_completed", false}, {"recovery", "rollback_incomplete"}}};
     if (error.code == 130)
       result.failure_after_completion = std::current_exception();
+    else if (error.fatal_failure)
+      result.failure_after_completion = error.fatal_failure;
     else {
       try {
         failure_hook(error);

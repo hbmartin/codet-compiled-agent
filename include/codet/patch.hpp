@@ -2,7 +2,12 @@
 #include "codet/core.hpp"
 namespace codet {
 struct IncompletePatchRollback : Error {
-  using Error::Error;
+  std::exception_ptr cause;
+  std::exception_ptr fatal_failure;
+  IncompletePatchRollback(std::string message, int code, std::exception_ptr primary,
+                          std::exception_ptr failure)
+      : Error(std::move(message), code), cause(std::move(primary)),
+        fatal_failure(std::move(failure)) {}
 };
 // An empty source denotes a create; an empty destination denotes a delete.
 // A distinct source and destination form one move throughout publication and rollback.
