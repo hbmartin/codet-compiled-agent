@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <curses.h>
 #include <cwchar>
+#include <fcntl.h>
 #include <future>
 #include <histedit.h>
 #include <iostream>
@@ -105,7 +106,7 @@ std::string stdin_text(const Cancellation &cancel, bool optional = false) {
     const int error = errno;
     cancel.check();
     if (count < 0) {
-      if (optional && error == EBADF)
+      if (optional && error == EBADF && ::fcntl(STDIN_FILENO, F_GETFD) == -1 && errno == EBADF)
         return out;
       if (error == EINTR || error == EAGAIN || error == EWOULDBLOCK)
         continue;
@@ -1328,7 +1329,10 @@ int detail::cli_main(const std::vector<std::string> &args, Cancellation &cancel,
     };
   Tools tools(config, files, processes, http, clock, approver, questioner, diagnostic, interaction);
   ApiProvider provider(http, credentials, clock);
+  detail::CliTurnFailure turn_failure;
   auto events = [&](const Json &event) {
+    if (o.format == "json")
+      turn_failure.observe(event);
     if (terminal)
       interaction->post(event);
     else if (o.format == "jsonl") {
@@ -1667,6 +1671,7 @@ int detail::cli_main(const std::vector<std::string> &args, Cancellation &cancel,
   auto run = [&](const std::string &text, bool verbatim = false,
                  const detail::PreparedPrompt *prepared = nullptr,
                  std::vector<ImageArtifact> images = {}) {
+    turn_failure = {};
     const auto owned_images = std::move(images);
     struct DeliverFiles {
       detail::CliDiagnostics &diagnostics;
@@ -1688,14 +1693,7 @@ int detail::cli_main(const std::vector<std::string> &args, Cancellation &cancel,
         return e.code;
       }
       if (o.format == "json") {
-        output.secondary_record([&] {
-          Json failed = {{"session_id", session.id}, {"status", "error"}, {"error", e.what()}};
-          if (const auto *raw = dynamic_cast<const ProviderError *>(&e))
-            failed["provider_error"] = raw->details();
-          if (dynamic_cast<const HookFailure *>(&e))
-            failed["hook_failure"] = true;
-          return failed.dump();
-        });
+        output.secondary_record([&] { return turn_failure.record(session.id, e).dump(); });
       }
       throw;
     } catch (const std::exception &e) {

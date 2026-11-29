@@ -295,6 +295,13 @@ class CliTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Cannot read stdin', result.stderr)
         self.assertEqual(len(self.server.requests), 1)
+        with (self.workspace / 'write-only-stdin').open('wb') as writer:
+            result = subprocess.run([BIN, '-C', str(self.workspace), 'exec', '--ephemeral', prompt],
+                                    stdin=writer, text=True, capture_output=True,
+                                    env=self.env, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Cannot read stdin', result.stderr)
+        self.assertEqual(len(self.server.requests), 1)
         login = closed_stdin('login', '--with-api-key')
         self.assertNotEqual(login.returncode, 0)
         self.assertIn('Cannot read stdin', login.stderr)

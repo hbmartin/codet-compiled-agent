@@ -1,6 +1,7 @@
 #include "codet/artifacts.hpp"
 #include "codet/computer.hpp"
 #include "codet/core.hpp"
+#include "codet/detail/cli_output.hpp"
 #include "codet/detail/prepared_prompt.hpp"
 #include "codet/interaction.hpp"
 #include "codet/output.hpp"
@@ -752,7 +753,9 @@ TEST_F(PatchReceipt, PendingInterruptPreservesCompletedHookStopInTurnFailure) {
   provider.tool = call("apply_patch", {{"patch", "*** Begin Patch\n*** Add File: once\n+kept\n"
                                                  "*** End Patch"}});
   Json failure;
+  detail::CliTurnFailure cli_failure;
   Agent agent(config, provider, tools, state, [&](const Json &event) {
+    cli_failure.observe(event);
     if (event.at("type") == "item.completed" && event.at("item").at("id") == provider.tool.id) {
       EXPECT_THAT(event.at("item").at("metadata").at("hook_stop").get<std::string>(),
                   HasSubstr("stopped by fixture"));
@@ -766,6 +769,11 @@ TEST_F(PatchReceipt, PendingInterruptPreservesCompletedHookStopInTurnFailure) {
     FAIL() << "expected an interrupted turn";
   } catch (const Error &error) {
     EXPECT_EQ(error.code, 130);
+    const auto record = cli_failure.record(session.id, error);
+    EXPECT_EQ(record.at("status"), "error");
+    EXPECT_EQ(record.at("error"), error.what());
+    EXPECT_TRUE(record.at("hook_failure"));
+    EXPECT_FALSE(detail::CliTurnFailure{}.record(session.id, error).contains("hook_failure"));
   }
   EXPECT_TRUE(failure.at("hook_failure"));
   EXPECT_EQ(files.read(config.cwd / "once"), "kept\n");

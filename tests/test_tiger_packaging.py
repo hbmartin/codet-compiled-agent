@@ -377,13 +377,108 @@ class ArchivePublication(unittest.TestCase):
         with patch.object(distribution.time, "time", return_value=now + grace - 1):
             distribution.publish_archive(third, self.archive)
         self.check_pair(pinned, b"old archive")
-        os.utime(previous.parent, (now - grace, now - grace))
         with patch.object(distribution.time, "time", return_value=now + grace + 1):
             distribution.publish_archive(third, self.archive)
         self.assertFalse(pinned.parent.exists())
         self.check_pair(previous, b"new archive")
         self.check_pair(self.archive, b"third archive")
         self.assertEqual((unknown / "non-package-file").read_text(), "keep")
+
+    def test_dangling_previous_and_unreadable_entry_do_not_block_selection(self):
+        distribution.publish_archive(self.old, self.archive)
+        pinned = self.archive.resolve(strict=True)
+        store = pinned.parent.parent
+        previous = store / "previous"
+        previous.symlink_to("0" * 64)
+        stray = store / ("1" * 64)
+        stray.mkdir()
+        iterdir = Path.iterdir
+
+        def unreadable(path):
+            if path.name == stray.name:
+                raise PermissionError("fixture unreadable generation")
+            return iterdir(path)
+
+        warning = io.StringIO()
+        with patch.object(Path, "iterdir", unreadable), contextlib.redirect_stderr(warning):
+            distribution.publish_archive(self.new, self.archive)
+        self.assertIn(stray.name, warning.getvalue())
+        self.assertEqual(os.readlink(previous), pinned.parent.name)
+        self.check_pair(pinned, b"old archive")
+        self.check_pair(self.archive, b"new archive")
+        self.assertTrue(stray.is_dir())
+
+    def test_grace_starts_after_an_interrupted_selection(self):
+        third = self.root / "third"
+        third.write_bytes(b"third archive")
+        distribution.publish_archive(self.old, self.archive)
+        pinned = self.archive.resolve(strict=True)
+        store = pinned.parent.parent
+        marker = distribution.retirement_marker(store, pinned.parent.name)
+        distribution.publish_archive(self.new, self.archive)
+        publish = distribution.replace_link
+
+        def interrupted(scratch, destination, target):
+            publish(scratch, destination, target)
+            if destination.name == "current":
+                raise OSError("injected interruption after selection")
+
+        with (
+            patch.object(distribution, "replace_link", side_effect=interrupted),
+            self.assertRaisesRegex(OSError, "injected interruption"),
+        ):
+            distribution.publish_archive(third, self.archive)
+        self.check_pair(self.archive, b"third archive")
+        self.assertFalse(marker.exists())
+        grace = distribution.GENERATION_GRACE
+        now = pinned.parent.stat().st_mtime + grace + 60
+        with patch.object(distribution.time, "time", return_value=now):
+            distribution.publish_archive(third, self.archive)
+        self.assertAlmostEqual(marker.stat().st_mtime, now, places=4)
+        self.check_pair(pinned, b"old archive")
+        with patch.object(distribution.time, "time", return_value=now + grace + 1):
+            distribution.publish_archive(third, self.archive)
+        self.assertFalse(pinned.parent.exists())
+        self.assertFalse(marker.exists())
+
+    def test_unreadable_retirement_and_reselection_get_fresh_grace(self):
+        files = [self.old, self.new]
+        for suffix in ("third", "fourth", "fifth"):
+            path = self.root / suffix
+            path.write_text(suffix)
+            files.append(path)
+        distribution.publish_archive(files[0], self.archive)
+        pinned = self.archive.resolve(strict=True)
+        marker = distribution.retirement_marker(pinned.parent.parent, pinned.parent.name)
+        distribution.publish_archive(files[1], self.archive)
+        inspect = distribution.archive_generation
+
+        def unreadable(path, name):
+            if path.name == pinned.parent.name:
+                raise PermissionError("fixture unreadable retiring generation")
+            return inspect(path, name)
+
+        grace = distribution.GENERATION_GRACE
+        now = pinned.parent.stat().st_mtime + grace + 60
+        with (
+            patch.object(distribution, "archive_generation", side_effect=unreadable),
+            patch.object(distribution.time, "time", return_value=now),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            distribution.publish_archive(files[2], self.archive)
+        self.check_pair(self.archive, b"third")
+        self.assertFalse(marker.exists())
+        with patch.object(distribution.time, "time", return_value=now):
+            distribution.publish_archive(files[2], self.archive)
+        self.assertTrue(marker.exists())
+        self.check_pair(pinned, b"old archive")
+        with patch.object(distribution.time, "time", return_value=now + grace + 60):
+            distribution.publish_archive(files[0], self.archive)
+            self.assertFalse(marker.exists())
+            distribution.publish_archive(files[3], self.archive)
+            distribution.publish_archive(files[4], self.archive)
+        self.assertAlmostEqual(marker.stat().st_mtime, now + grace + 60, places=4)
+        self.check_pair(pinned, b"old archive")
 
     def test_interrupted_selection_defers_generation_pruning(self):
         third = self.root / "third"
