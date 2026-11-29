@@ -1288,13 +1288,13 @@ ToolResult Tools::execute(const ToolCall &call, const Cancellation &cancel) {
       }
     }
     if (result.content.size() > response_limit) {
-      Message report;
-      report.role = "tool";
-      report.tool_call_id = call.id;
-      report.text =
-          Json({{"content", result.content}, {"is_error", true}, {"metadata", result.metadata}})
-              .dump();
       try {
+        Message report;
+        report.role = "tool";
+        report.tool_call_id = call.id;
+        report.text =
+            Json({{"content", result.content}, {"is_error", true}, {"metadata", result.metadata}})
+                .dump();
         result.metadata["result_path"] = retain_result(report);
         result.metadata["projection_truncated"] = true;
         result.message_id = std::move(report.message_id);
@@ -1304,9 +1304,9 @@ ToolResult Tools::execute(const ToolCall &call, const Cancellation &cancel) {
             response_limit);
       } catch (const std::exception &archive_error) {
         // Without a durable archive, the journal itself must carry every recovery path.
+        result.failure_after_completion =
+            stronger_patch_failure(result.failure_after_completion, std::current_exception());
         result.metadata["capture_error"] = bounded_text(archive_error.what(), 512);
-        if (!result.failure_after_completion && fatal(std::current_exception()))
-          result.failure_after_completion = std::current_exception();
       }
     }
     return result;

@@ -158,44 +158,57 @@ struct FileVersion {
 
 using SourceVersions = std::map<std::pair<dev_t, ino_t>, FileVersion>;
 
-std::exception_ptr fatal_patch_failure(const std::exception_ptr &failure) {
+enum class FailurePriority { ordinary, interruption, resource, allocation };
+
+FailurePriority patch_failure_priority(const std::exception_ptr &failure) noexcept {
+  if (!failure)
+    return FailurePriority::ordinary;
   try {
     std::rethrow_exception(failure);
-  } catch (const IncompletePatchRollback &error) {
-    return error.fatal_failure;
+  } catch (const std::bad_alloc &) {
+    return FailurePriority::allocation;
+  } catch (const ProcessResourceError &) {
+    return FailurePriority::resource;
+  } catch (const Error &error) {
+    return error.code == 130 ? FailurePriority::interruption : FailurePriority::ordinary;
+  } catch (const std::exception &) {
+    return FailurePriority::ordinary;
   } catch (...) {
-    return fatal(failure) ? failure : std::exception_ptr{};
+    return FailurePriority::resource;
   }
 }
 
-[[noreturn]] void rollback_error(const std::exception_ptr &primary, const std::string &failure,
-                                 const std::exception_ptr &undo_failure) {
-  auto deferred = fatal_patch_failure(primary);
-  if (!deferred)
-    deferred = undo_failure;
-  const auto describe = [&](const char *message, int code, const std::exception_ptr &cause) {
-    try {
-      return IncompletePatchRollback(std::string(message) +
-                                         "\nPatch rollback needs attention:" + failure,
-                                     code, cause, deferred);
-    } catch (...) {
-      if (deferred)
-        std::rethrow_exception(deferred);
-      throw;
-    }
-  };
+std::string describe_failure(const std::exception_ptr &failure) {
   try {
-    std::rethrow_exception(primary);
-  } catch (const IncompletePatchRollback &error) {
-    throw describe(error.what(), error.code, error.cause);
-  } catch (const Error &error) {
-    throw describe(error.what(), error.code, primary);
+    std::rethrow_exception(failure);
   } catch (const std::exception &error) {
-    throw describe(error.what(), 1, primary);
+    return error.what();
   } catch (...) {
-    throw describe("Unknown patch failure", 1, primary);
+    return "Unknown patch failure";
   }
 }
+
+int patch_failure_code(const std::exception_ptr &primary,
+                       const std::exception_ptr &fatal) noexcept {
+  const auto priority = patch_failure_priority(fatal);
+  if (priority == FailurePriority::interruption)
+    return 130;
+  if (priority != FailurePriority::ordinary)
+    return 1;
+  try {
+    std::rethrow_exception(primary);
+  } catch (const Error &error) {
+    return error.code;
+  } catch (...) {
+    return 1;
+  }
+}
+
+struct RecoveryEntry {
+  std::string location, before_image;
+  const char *operation = "";
+  std::exception_ptr failure;
+};
 
 class Stage {
   fs::path directory_;
@@ -203,6 +216,7 @@ class Stage {
 
 public:
   fs::path file, retired;
+  RecoveryEntry restoration;
   explicit Stage(const fs::path &parent) {
     auto pattern = (parent / ".codet-patch-XXXXXX").string();
     if (!::mkdtemp(pattern.data()))
@@ -234,13 +248,11 @@ public:
       }
       context = "Could not sync directory after restoring link at ";
       ops.sync_directory(path.parent_path());
-    } catch (const std::exception &error) {
+    } catch (...) {
       keep();
-      const auto undo_failure = fatal_patch_failure(std::current_exception());
-      rollback_error(primary,
-                     "\n" + std::string(context) + path.string() + "; retained at " +
-                         retired.string() + ": " + error.what(),
-                     undo_failure);
+      restoration.operation = context;
+      restoration.failure = std::current_exception();
+      std::rethrow_exception(primary);
     }
   }
 };
@@ -358,20 +370,22 @@ size_t attr_size(int fd, const std::string &name, const fs::path &path) {
 }
 std::set<std::string> attr_names(int fd, const fs::path &path) {
   const auto n = list_attributes(fd, nullptr, 0);
+  const int size_error = errno;
 #ifdef __linux__
-  if (n < 0 && errno == EOPNOTSUPP)
+  if (n < 0 && size_error == EOPNOTSUPP)
     return {};
 #endif
   if (n < 0)
-    metadata_error("Enumerate patch attributes in", path, errno);
+    metadata_error("Enumerate patch attributes in", path, size_error);
   if (n > ssize_t{1024} * 1024)
     metadata_error("Attribute list too large to verify:", path, E2BIG);
   if (!n)
     return {};
   std::string names(static_cast<size_t>(n), '\0');
   const auto got = list_attributes(fd, names.data(), names.size());
+  const int read_error = errno;
   if (got != n)
-    metadata_error("Cannot verify attribute list:", path, got < 0 ? errno : ERANGE);
+    metadata_error("Cannot verify attribute list:", path, got < 0 ? read_error : ERANGE);
   std::set<std::string> result;
   for (size_t i = 0; i < names.size();) {
     const auto end = names.find('\0', i);
@@ -397,16 +411,18 @@ std::string attribute(int fd, const std::string &name, const fs::path &path) {
 #ifdef __APPLE__
 std::string acl_text(int fd, const fs::path &path) {
   const auto acl = ::acl_get_fd(fd);
+  const int acl_error = errno;
   if (!acl) {
-    if (errno == ENOENT)
+    if (acl_error == ENOENT)
       return {};
-    metadata_error("Read patch ACL on", path, errno);
+    metadata_error("Read patch ACL on", path, acl_error);
   }
   std::unique_ptr<void, decltype(&::acl_free)> owner(acl, ::acl_free);
   ssize_t size = 0;
   char *text = ::acl_to_text(acl, &size);
+  const int text_error = errno;
   if (!text || size < 0)
-    metadata_error("Inspect patch ACL on", path, errno);
+    metadata_error("Inspect patch ACL on", path, text_error);
   std::unique_ptr<void, decltype(&::acl_free)> text_owner(text, ::acl_free);
   return {text, static_cast<size_t>(size)};
 }
@@ -414,17 +430,20 @@ std::string acl_text(int fd, const fs::path &path) {
 template <class Consume>
 void read_fork(const fs::path &source, const Cancellation &cancel, Consume consume) {
   const auto from = source / "..namedfork/rsrc";
-  Descriptor input(::open(from.c_str(), O_RDONLY));
+  const int fd = ::open(from.c_str(), O_RDONLY);
+  const int open_error = errno;
+  Descriptor input(fd);
   if (input.fd < 0)
-    metadata_error("Open patch resource fork", from, errno);
+    metadata_error("Open patch resource fork", from, open_error);
   std::array<char, 32768> data{};
   for (;;) {
     cancel.check();
     const auto n = ::read(input.fd, data.data(), data.size());
-    if (n < 0 && errno == EINTR)
+    const int read_error = errno;
+    if (n < 0 && read_error == EINTR)
       continue;
     if (n < 0)
-      metadata_error("Read patch resource fork", from, errno);
+      metadata_error("Read patch resource fork", from, read_error);
     if (!n)
       return;
     consume(data.data(), static_cast<size_t>(n));
@@ -619,9 +638,25 @@ struct Prepared {
   std::unique_ptr<Stage> backup, staged;
   FileVersion *original = nullptr;
   FileVersion replacement;
+  RecoveryEntry undo;
   bool published = false, publication_verified = false, retired = false, unreadable_add = false;
 
   Prepared(const PatchChange &c, const PatchFileOps &o) : change(c), ops(o), replacement(o) {}
+  void prepare_recovery() {
+    undo.location = safe_text(change.source.string() + " -> " + change.destination.string());
+    if (backup) {
+      undo.before_image = safe_text(" (before-image: " + backup->file.string() + ")");
+      backup->restoration.location =
+          safe_text(change.source.string() + "; retained at " + backup->retired.string());
+    }
+    if (staged)
+      staged->restoration.location =
+          safe_text(change.destination.string() + "; retained at " + staged->retired.string());
+  }
+  std::array<const RecoveryEntry *, 3> recovery_entries() const noexcept {
+    return {backup ? &backup->restoration : nullptr, staged ? &staged->restoration : nullptr,
+            &undo};
+  }
   void prepare(SourceVersions &sources, CreatedParents &parents, const Cancellation &cancel) {
     const auto &src = change.source, &dst = change.destination;
     if (!src.empty()) {
@@ -815,6 +850,14 @@ struct Prepared {
 };
 } // namespace
 
+std::exception_ptr stronger_patch_failure(const std::exception_ptr &first,
+                                          const std::exception_ptr &second) noexcept {
+  const auto prior = patch_failure_priority(first), next = patch_failure_priority(second);
+  if (next > prior)
+    return second;
+  return prior == FailurePriority::ordinary ? std::exception_ptr{} : first;
+}
+
 void PatchFileOps::link_exclusive(const fs::path &from, const fs::path &to) const {
   if (::link(from.c_str(), to.c_str()))
     io_error("Cannot create exclusive patch link at", to);
@@ -900,11 +943,21 @@ void publish_native_patch(const std::vector<PatchChange> &changes, const Cancell
   cancel.check();
   std::vector<Prepared> prepared;
   prepared.reserve(changes.size());
+  constexpr std::string_view fallback_heading =
+      "Patch rollback needs attention (detailed report unavailable):";
+  size_t fallback_size = fallback_heading.size();
   for (const auto &change : changes) {
     cancel.check();
     prepared.emplace_back(change, ops);
     prepared.back().prepare(sources, parents, cancel);
+    prepared.back().prepare_recovery();
+    for (const auto *entry : prepared.back().recovery_entries())
+      if (entry)
+        fallback_size += 1 + entry->location.size() + entry->before_image.size();
   }
+  auto fallback = std::make_shared<std::string>(fallback_heading);
+  fallback->resize(fallback_size);
+  IncompletePatchRollback fallback_error("Patch rollback needs attention", 1, {}, {}, fallback);
   try {
     // Each commit checks cancellation before its final directory sync. Once
     // that sync succeeds, a pending request applies to the next operation.
@@ -914,36 +967,56 @@ void publish_native_patch(const std::vector<PatchChange> &changes, const Cancell
     }
   } catch (...) {
     const auto primary = std::current_exception();
-    std::string failures;
-    std::exception_ptr undo_failure, reporting_failure;
+    auto deferred = stronger_patch_failure({}, primary);
+    bool incomplete = false;
     for (auto it = prepared.rbegin(); it != prepared.rend(); ++it) {
       try {
         it->rollback();
-      } catch (const std::exception &error) {
+      } catch (...) {
         if (it->backup)
           it->backup->keep();
-        if (!undo_failure)
-          undo_failure = fatal_patch_failure(std::current_exception());
-        if (!reporting_failure) {
-          try {
-            failures += "\n" + it->change.source.string() + " -> " +
-                        it->change.destination.string() + ": " + error.what();
-            if (it->backup)
-              failures += " (before-image: " + it->backup->file.string() + ")";
-          } catch (...) {
-            reporting_failure = std::current_exception();
-          }
-        }
+        it->undo.failure = std::current_exception();
       }
+      for (const auto *entry : it->recovery_entries())
+        if (entry && entry->failure) {
+          incomplete = true;
+          deferred = stronger_patch_failure(deferred, entry->failure);
+        }
     }
-    if (reporting_failure) {
-      const auto primary_fatal = fatal_patch_failure(primary);
-      std::rethrow_exception(primary_fatal ? primary_fatal
-                                           : (undo_failure ? undo_failure : reporting_failure));
+    if (!incomplete)
+      std::rethrow_exception(primary);
+    std::optional<IncompletePatchRollback> detailed;
+    try {
+      auto message = describe_failure(primary) + "\nPatch rollback needs attention:";
+      for (auto it = prepared.rbegin(); it != prepared.rend(); ++it)
+        for (const auto *entry : it->recovery_entries())
+          if (entry && entry->failure) {
+            message += '\n';
+            message += entry->operation;
+            message += entry->location + ": " + describe_failure(entry->failure);
+            message += entry->before_image;
+          }
+      detailed.emplace(std::move(message), patch_failure_code(primary, deferred), primary,
+                       deferred);
+    } catch (...) {
+      // These strings and the exception were allocated before any public name changed.
+      auto *out = fallback->data() + fallback_heading.size();
+      for (auto it = prepared.rbegin(); it != prepared.rend(); ++it)
+        for (const auto *entry : it->recovery_entries())
+          if (entry && entry->failure) {
+            *out++ = '\n';
+            out = std::copy(entry->location.begin(), entry->location.end(), out);
+            out = std::copy(entry->before_image.begin(), entry->before_image.end(), out);
+          }
+      if (out != fallback->data() + fallback->size())
+        *out = '\0';
+      deferred = stronger_patch_failure(deferred, std::current_exception());
+      fallback_error.code = patch_failure_code(primary, deferred);
+      fallback_error.cause = primary;
+      fallback_error.fatal_failure = deferred;
+      throw fallback_error;
     }
-    if (!failures.empty())
-      rollback_error(primary, failures, undo_failure);
-    std::rethrow_exception(primary);
+    throw *detailed;
   }
   parents.commit();
 }

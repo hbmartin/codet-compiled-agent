@@ -239,23 +239,32 @@ def archive_generation(path, name):
             and checksum.read_bytes() == expected)
 
 
-def update_previous(store, previous, scratch, name, old):
-    prior = selected_generation(store, previous)
-    if prior == old:
+def retirement_marker(store, digest):
+    return store / (".retired-" + digest)
+
+
+def clear_retirement(marker):
+    try:
+        marker.unlink()
+    except FileNotFoundError:
         return
-    # Readers may still be opening the pair. Start grace when a generation
-    # leaves the protected pair. On adoption, the earlier selections are unknown.
-    candidates = [store / prior] if prior else list(store.iterdir())
-    now = time.time()
-    for path in candidates:
-        if (path.name != old and stat.S_ISDIR(path.lstat().st_mode)
-                and archive_generation(path, name)):
-            os.utime(path, (now, now), follow_symlinks=False)
-            sync_path(path)
+    sync_path(marker.parent)
+
+
+def update_previous(previous, scratch, old):
+    try:
+        status = previous.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISLNK(status.st_mode):
+            raise ValueError("Archive previous pointer is not a symlink: " + str(previous))
+        if os.readlink(previous) == old:
+            return
     replace_link(scratch, previous, old)
 
 
-def prune_archive_store(store, name, current, previous):
+def prune_archive_store(store, scratch, name, current, previous):
     # Equal pointers mean a prior process stopped between the two updates.
     # Keep every generation until a later switch establishes a distinct pair.
     prune_generations = previous is not None and previous != current
@@ -264,16 +273,42 @@ def prune_archive_store(store, name, current, previous):
     try:
         for path in store.iterdir():
             try:
+                if path == scratch:
+                    continue
                 status = path.lstat()
-                if not stat.S_ISDIR(status.st_mode) or now - status.st_mtime < GENERATION_GRACE:
+                if not stat.S_ISDIR(status.st_mode):
                     continue
-                stage = path.name.startswith(".stage-")
-                if not stage and (not prune_generations or path.name in (current, previous)
-                                  or not archive_generation(path, name)):
-                    continue
+                if path.name.startswith(".stage-"):
+                    if now - status.st_mtime < GENERATION_GRACE:
+                        continue
+                else:
+                    if (not prune_generations or path.name in (current, previous)
+                            or not re.fullmatch(r"[0-9a-f]{64}", path.name)):
+                        continue
+                    marker = retirement_marker(store, path.name)
+                    try:
+                        retired = marker.lstat()
+                    except FileNotFoundError:
+                        if not archive_generation(path, name):
+                            continue
+                        # A missing stamp also covers a crash after the selection
+                        # switch and older stores that tracked age on the directory.
+                        pending = scratch / "retired"
+                        pending.write_bytes(b"")
+                        os.utime(pending, (now, now))
+                        sync_path(pending)
+                        os.replace(pending, marker)
+                        sync_path(store)
+                        continue
+                    if not stat.S_ISREG(retired.st_mode) or retired.st_size:
+                        raise ValueError("Invalid archive retirement marker: " + str(marker))
+                    if (now - retired.st_mtime < GENERATION_GRACE
+                            or not archive_generation(path, name)):
+                        continue
+                    clear_retirement(marker)
                 shutil.rmtree(path)
                 removed = True
-            except OSError as error:
+            except (OSError, ValueError) as error:
                 print(f"Could not prune Tiger archive entry {path}: {error}", file=sys.stderr)
         if removed:
             sync_path(store)
@@ -314,18 +349,20 @@ def publish_archive(staged, final):
                     raise ValueError("Legacy archive conflicts with current generation")
                 store_generation(final, store, scratch, final.name)
                 if not current.is_symlink():
+                    clear_retirement(retirement_marker(store, old))
                     replace_link(scratch, current, old)
             new = store_generation(staged, store, scratch, final.name)
+            clear_retirement(retirement_marker(store, new))
             for path in public:
                 if not path.is_symlink():
                     replace_link(scratch, path, store.name + "/current/" + path.name)
             if old != new:
                 if old is not None:
-                    update_previous(store, previous, scratch, final.name, old)
+                    update_previous(previous, scratch, old)
                 replace_link(scratch, current, new)
-        try:
-            prior = selected_generation(store, previous)
-        except (OSError, ValueError) as error:
-            print(f"Could not prune Tiger archive generations: {error}", file=sys.stderr)
-            prior = None
-        prune_archive_store(store, final.name, new, prior)
+            try:
+                prior = selected_generation(store, previous)
+            except (OSError, ValueError) as error:
+                print(f"Could not prune Tiger archive generations: {error}", file=sys.stderr)
+                prior = None
+            prune_archive_store(store, scratch, final.name, new, prior)

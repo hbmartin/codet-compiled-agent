@@ -16,6 +16,23 @@
 #include <unistd.h>
 
 namespace codet::detail {
+class CliTurnFailure {
+  bool hook_failure_ = false;
+
+public:
+  void observe(const Json &event) {
+    if (event.at("type") == "turn.failed")
+      hook_failure_ = event.at("error").value("hook_failure", false);
+  }
+  Json record(const std::string &session_id, const Error &error) const {
+    Json failed = {{"session_id", session_id}, {"status", "error"}, {"error", error.what()}};
+    if (const auto *provider = dynamic_cast<const ProviderError *>(&error))
+      failed["provider_error"] = provider->details();
+    if (hook_failure_ || dynamic_cast<const HookFailure *>(&error))
+      failed["hook_failure"] = true;
+    return failed;
+  }
+};
 // Required headless records fail closed; line-mode display may attempt later records.
 class CliOutput {
   DiagnosticWriter writer_;

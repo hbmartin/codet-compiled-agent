@@ -11,6 +11,7 @@
 #include "codet/detail/ui_history.hpp"
 #include "codet/diagnostics.hpp"
 #include "codet/interaction.hpp"
+#include "codet/patch.hpp"
 #include "codet/prompt.hpp"
 #include "journal_fixture.hpp"
 #include "journal_metrics.hpp"
@@ -24,6 +25,9 @@
 #include <new>
 #include <sqlite3.h>
 #include <typeinfo>
+#ifdef __APPLE__
+#include <sys/xattr.h>
+#endif
 using namespace codet;
 namespace fault {
 bool after_commit = false, after_token = false, fired = false;
@@ -42,6 +46,10 @@ size_t largest_allocation = 0, journal_reads = 0, transcript_rows_read = 0;
 const char *failed_query = nullptr;
 int failed_status = SQLITE_IOERR;
 bool failed_allocation = false, failed_rollback = false;
+#ifdef __APPLE__
+thread_local bool clobber_errno = false, clobbered_errno = false;
+thread_local int next_xattr_errno = 0;
+#endif
 void arm() noexcept {
   countdown = skip;
 }
@@ -61,6 +69,10 @@ void disable() noexcept {
   failed_allocation = failed_rollback = false;
   failed_status = SQLITE_IOERR;
   skip = 0;
+#ifdef __APPLE__
+  clobber_errno = clobbered_errno = false;
+  next_xattr_errno = 0;
+#endif
 }
 // Measurement has independent ownership from allocation-fault injection.
 class AllocationMeasurement {
@@ -87,8 +99,16 @@ void *operator new(std::size_t n) {
   }
   if (fault::countdown > 0)
     --fault::countdown;
-  if (void *p = std::malloc(n ? n : 1))
+  if (void *p = std::malloc(n ? n : 1)) {
+#ifdef __APPLE__
+    if (fault::clobber_errno) {
+      fault::clobber_errno = false;
+      fault::clobbered_errno = true;
+      errno = EIO;
+    }
+#endif
     return p;
+  }
   throw std::bad_alloc();
 }
 void *operator new[](std::size_t n) {
@@ -122,6 +142,18 @@ void operator delete(void *p, const std::nothrow_t &) noexcept {
 void operator delete[](void *p, const std::nothrow_t &) noexcept {
   ::operator delete(p);
 }
+#ifdef __APPLE__
+extern "C" ssize_t flistxattr(int fd, char *names, size_t size, int options) {
+  static const auto list = reinterpret_cast<decltype(&flistxattr)>(dlsym(RTLD_NEXT, "flistxattr"));
+  if (fault::next_xattr_errno) {
+    errno = fault::next_xattr_errno;
+    fault::next_xattr_errno = 0;
+    fault::clobber_errno = true;
+    return -1;
+  }
+  return list(fd, names, size, options);
+}
+#endif
 extern "C" int sqlite3_exec(sqlite3 *db, const char *sql,
                             int (*callback)(void *, int, char **, char **), void *context,
                             char **error) {
@@ -1966,6 +1998,143 @@ TEST_F(PublicationFault, ReceiptPathIsReportedWhenDiagnosticConstructionCannotAl
   }
   EXPECT_EQ(receipts, 1u);
 }
+
+TEST_F(PublicationFault, RollbackFormattingAllocationFailureJournalsRetainedFile) {
+  struct RecoveryFiles : FileSystem, PatchFileOps {
+    NativeFileSystem native;
+    Cancellation &cancel;
+    fs::path source, destination;
+    mutable fs::path saved;
+    bool private_restore;
+    Error collision{"fixture link collision"};
+
+    RecoveryFiles(Cancellation &token, const fs::path &root, bool restore)
+        : cancel(token), source(root / "source"), destination(root / "destination"),
+          private_restore(restore) {}
+    std::string read(const fs::path &path, size_t limit) const override {
+      return native.read(path, limit);
+    }
+    void atomic_write(const fs::path &path, const std::string &bytes, bool secret) override {
+      native.atomic_write(path, bytes, secret);
+    }
+    fs::path canonical(const fs::path &path) const override {
+      return native.canonical(path);
+    }
+    void remove(const fs::path &path) override {
+      native.remove(path);
+    }
+    void publish_patch(const std::vector<PatchChange> &changes,
+                       const Cancellation &token) override {
+      publish_native_patch(changes, token, *this);
+    }
+    void retire(const fs::path &from, const fs::path &to) const override {
+      PatchFileOps::retire(from, to);
+      if (private_restore && from == source)
+        conflict();
+    }
+    void sync_directory(const fs::path &path) const override {
+      PatchFileOps::sync_directory(path);
+      if (!private_restore && path == source.parent_path() && fs::exists(destination) &&
+          !fs::exists(source))
+        conflict();
+    }
+    void link_exclusive(const fs::path &from, const fs::path &to) const override {
+      if (cancel.requested && to == source) {
+        saved = from;
+        fault::arm();
+        throw collision;
+      }
+      PatchFileOps::link_exclusive(from, to);
+    }
+    void conflict() const {
+      NativeFileSystem{}.atomic_write(source, "competing\n");
+      cancel.requested = true;
+    }
+  };
+  struct OnePatch : Provider {
+    ToolCall patch;
+    int requests = 0;
+    ProviderResult complete(const Config &, const std::string &, const std::vector<Message> &,
+                            const Json &, const Cancellation &, const ChunkSink &,
+                            const ItemSink &) override {
+      ++requests;
+      ProviderResult result;
+      result.message.role = "assistant";
+      result.message.calls = {patch};
+      return result;
+    }
+  };
+  for (const bool private_restore : {false, true}) {
+    SCOPED_TRACE(private_restore);
+    TempDirectory temp;
+    Config config;
+    config.home = temp.root / "home";
+    config.cwd = fs::canonical(temp.root) / "work";
+    config.roots = {config.cwd};
+    config.provider = "openai";
+    config.model = "fixture";
+    config.permission_mode = "bypass";
+    config.tool_output_limit = 8192;
+    fs::create_directories(config.cwd);
+    Cancellation cancel;
+    RecoveryFiles files(cancel, config.cwd, private_restore);
+    files.atomic_write(files.source, "original\n", false);
+    NativeProcesses processes;
+    NoHttp http;
+    SystemClock clock;
+    StateStore store(config.home);
+    auto session = store.create();
+    OnePatch provider;
+    const std::string move = private_restore ? "" : "*** Move to: destination\n";
+    provider.patch = {"patch-once",
+                      "apply_patch",
+                      {{"patch", "*** Begin Patch\n*** Update File: source\n" + move +
+                                     "@@\n-original\n+edited\n*** Add File: later\n"
+                                     "+later\n*** End Patch"}}};
+    Tools tools(config, files, processes, http, clock);
+    Agent agent(config, provider, tools, store, {});
+    fault::fired = false;
+    try {
+      agent.run(session, "apply once", cancel);
+      FAIL() << "expected a fatal turn failure";
+    } catch (const Error &error) {
+      EXPECT_NE(error.code, 130);
+      EXPECT_STREQ(error.what(), std::bad_alloc().what());
+    }
+    ASSERT_TRUE(fault::fired);
+    ASSERT_FALSE(files.saved.empty());
+    EXPECT_TRUE(cancel.requested);
+    EXPECT_EQ(provider.requests, 1);
+    EXPECT_EQ(files.native.read(files.source), "competing\n");
+    EXPECT_EQ(files.native.read(files.saved), "original\n");
+    EXPECT_EQ(fs::exists(files.destination), !private_restore);
+    EXPECT_FALSE(fs::exists(config.cwd / "later"));
+    StateStore reopened(config.home);
+    const auto recovered = reopened.load_id(session.id);
+    ASSERT_EQ(recovered.messages.back().tool_call_id, "patch-once");
+    const auto result = Json::parse(recovered.messages.back().text);
+    EXPECT_EQ(result.at("metadata").at("recovery"), "rollback_incomplete");
+    const auto report = result.at("content").get<std::string>();
+    EXPECT_NE(report.find("detailed report unavailable"), std::string::npos);
+    EXPECT_NE(report.find(files.saved.string()), std::string::npos);
+  }
+}
+#ifdef __APPLE__
+TEST_F(PublicationFault, PublishedAttributeListRetryUsesSyscallErrnoAcrossAllocation) {
+  struct RangeOnce : PatchFileOps {
+    void link_exclusive(const fs::path &from, const fs::path &to) const override {
+      PatchFileOps::link_exclusive(from, to);
+      fault::next_xattr_errno = ERANGE;
+    }
+  } ops;
+  TempDirectory temp;
+  const auto destination = temp.root / "added";
+  publish_native_patch({{{}, destination, {}, "edited\n"}}, Cancellation{}, ops);
+  EXPECT_TRUE(fault::clobbered_errno);
+  EXPECT_EQ(NativeFileSystem{}.read(destination), "edited\n");
+}
+#endif
+
 TEST_F(PublicationFault, RevisionSchemaOperationalFailuresRetainSqliteResultCodes) {
   for (const auto *query : {"PRAGMA schema_version", "SELECT sql FROM sqlite_master WHERE name=?"})
     for (int status : {SQLITE_BUSY, SQLITE_IOERR}) {
