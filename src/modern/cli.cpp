@@ -86,7 +86,7 @@ struct Options {
   std::vector<fs::path> roots, images;
   std::vector<std::string> positionals;
 };
-std::string stdin_text(const Cancellation &cancel) {
+std::string stdin_text(const Cancellation &cancel, bool optional = false) {
   std::string out;
   char buffer[8192];
   for (;;) {
@@ -105,6 +105,8 @@ std::string stdin_text(const Cancellation &cancel) {
     const int error = errno;
     cancel.check();
     if (count < 0) {
+      if (optional && error == EBADF)
+        return out;
       if (error == EINTR || error == EAGAIN || error == EWOULDBLOCK)
         continue;
       throw Error("Cannot read stdin: " + std::string(std::strerror(error)));
@@ -1187,7 +1189,7 @@ int detail::cli_main(const std::vector<std::string> &args, Cancellation &cancel,
   const bool will_run = o.command != "sessions" && o.command != "export" && o.command != "repair";
   const bool headless = o.exec || !isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO);
   if (will_run && headless && !isatty(STDIN_FILENO)) {
-    auto input = stdin_text(cancel);
+    auto input = stdin_text(cancel, true);
     if (prompt.empty() || prompt == "-")
       prompt = input;
     else if (!input.empty())
@@ -1877,8 +1879,12 @@ int detail::cli_main(const std::vector<std::string> &args, Cancellation &cancel,
       const auto handles = tools.live_exec_sessions(session.id);
       if (!handles.empty()) {
         const auto answer = terminal->confirm_new_session(session.id, handles.size(), cancel);
-        if (cancel.requested.exchange(false) || answer == false) {
+        if (cancel.requested.exchange(false)) {
           terminal->say("Kept the current conversation.");
+          continue;
+        }
+        if (answer == false) {
+          terminal->say("Kept the current conversation. Job stop declined.");
           continue;
         }
         if (!answer) {

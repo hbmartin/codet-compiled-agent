@@ -5,6 +5,27 @@
 #include <iostream>
 
 namespace codet {
+namespace {
+bool matches_hook(const std::string &matcher, const std::string &subject) {
+  return ::fnmatch(matcher.c_str(), subject.c_str(), 0) == 0;
+}
+} // namespace
+
+bool Tools::has_post_tool_use_hook(const std::string &tool_name) const {
+  const auto hooks = config_.hooks.find("PostToolUse");
+  if (hooks == config_.hooks.end() || !hooks->is_array())
+    return false;
+  for (const auto &hook : *hooks) {
+    if (!hook.is_object())
+      continue;
+    const auto matcher = hook.find("matcher");
+    if (matcher == hook.end() ||
+        (matcher->is_string() && matches_hook(matcher->get_ref<const std::string &>(), tool_name)))
+      return true;
+  }
+  return false;
+}
+
 HookOutcome Tools::run_hooks(const std::string &event, const Json &input,
                              const Cancellation &cancel, int budget_ms,
                              DiagnosticBuffer *external) {
@@ -75,7 +96,7 @@ HookOutcome Tools::run_hooks(const std::string &event, const Json &input,
       const bool operation_alias = event == "PermissionRequest" &&
                                    (matcher == "exec_command" || matcher == "write_stdin") &&
                                    matcher == input.value("tool", "");
-      if (!operation_alias && fnmatch(matcher.c_str(), subject.c_str(), 0))
+      if (!operation_alias && !matches_hook(matcher, subject))
         continue;
       ProcessSpec spec;
       spec.cwd = config_.cwd;

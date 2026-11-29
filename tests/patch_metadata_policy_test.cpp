@@ -278,6 +278,59 @@ TEST(PatchMetadataPolicy, PublishedAddAndUpdateAcceptNewAppAttributesButRollback
   }
 }
 
+TEST(PatchMetadataPolicy, RollbackRechecksUnverifiedPublicationAfterMetadataFailure) {
+  for (const bool add : {false, true}) {
+    for (const std::string edit : {"none", "contents", "attribute"}) {
+      SCOPED_TRACE(add);
+      SCOPED_TRACE(edit);
+      TempDirectory dir;
+      NativeFileSystem files;
+      const auto target = dir.root / "target";
+      if (!add)
+        files.atomic_write(target, "before");
+      MetadataOps ops;
+      bool linked = false, failed_read = false;
+      ops.after_link = [&](const fs::path &path) { linked |= path == target; };
+      ops.reading_acl = [&](const fs::path &path) {
+        if (path != target || !linked || failed_read)
+          return;
+        failed_read = true;
+        EXPECT_EQ(files.read(target), "after");
+        if (edit == "contents") {
+          std::ofstream writer(target);
+          writer << "by another writer";
+        } else if (edit == "attribute")
+          set_attribute(target, note, "by another writer");
+        throw std::system_error(EIO, std::generic_category(), "injected post-link read failure");
+      };
+      const auto change = add ? PatchChange{{}, target, {}, "after"}
+                              : PatchChange{target, target, digest("before"), "after"};
+      try {
+        publish_native_patch({change}, Cancellation{}, ops);
+        FAIL() << "expected post-link read error";
+      } catch (const Error &error) {
+        const std::string detail = error.what();
+        EXPECT_NE(detail.find("injected post-link read failure"), std::string::npos);
+        EXPECT_EQ(detail.find("rollback needs attention") != std::string::npos, edit != "none");
+        if (!add && edit != "none") {
+          EXPECT_NE(detail.find("(before-image: "), std::string::npos);
+        }
+      }
+      ASSERT_TRUE(failed_read);
+      if (edit == "attribute") {
+        EXPECT_EQ(files.read(target), "after");
+        EXPECT_EQ(get_attribute(target, note), "by another writer");
+      } else if (edit == "contents") {
+        EXPECT_EQ(files.read(target), "by another writer");
+      } else if (add) {
+        EXPECT_FALSE(fs::exists(target));
+      } else {
+        EXPECT_EQ(files.read(target), "before");
+      }
+    }
+  }
+}
+
 TEST(PatchMetadataPolicy, MoveRejectsNewAnnotationsBeforeRemovingItsSource) {
   TempDirectory dir;
   NativeFileSystem files;

@@ -265,6 +265,45 @@ TEST(PatchPublication, CompetingFileAtPublicationIsNeverReplaced) {
     EXPECT_EQ(permissions(dst), 0600);
   }
 }
+TEST(PatchPublication, FailedBatchRemovesOnlyOwnedEmptyParents) {
+  for (const std::string mode : {"prepare", "commit", "occupied", "replaced"}) {
+    SCOPED_TRACE(mode);
+    TempDirectory dir;
+    NativeFileSystem files;
+    ControlledPatchOps ops;
+    const auto base = dir.root / "existing", parent = base / "new", nested = parent / "nested";
+    const auto dst = nested / "added", moved = base / "moved";
+    fs::create_directory(base);
+    bool injected = false;
+    ops.before = [&](const std::string &operation, const fs::path &path) {
+      if (mode == "commit" && operation == "link" && path == dst) {
+        injected = true;
+        throw Error("injected commit error");
+      }
+      if (mode == "commit" || operation != "sync" || path != base || injected)
+        return;
+      injected = true;
+      if (mode == "occupied")
+        files.atomic_write(parent / "writer", "kept");
+      if (mode == "replaced") {
+        fs::rename(parent, moved);
+        fs::create_directory(parent);
+      }
+      throw Error("injected prepare error");
+    };
+    EXPECT_THROW(publish_native_patch({{{}, dst, {}, "added"}}, Cancellation{}, ops), Error);
+    ASSERT_TRUE(injected);
+    EXPECT_FALSE(fs::exists(dst));
+    EXPECT_TRUE(fs::is_directory(base));
+    if (mode == "occupied")
+      EXPECT_EQ(files.read(parent / "writer"), "kept");
+    else if (mode == "replaced") {
+      EXPECT_TRUE(fs::is_directory(parent));
+      EXPECT_TRUE(fs::is_directory(moved));
+    } else
+      EXPECT_FALSE(fs::exists(parent));
+  }
+}
 
 TEST(PatchPublication, InPlaceUpdatePreservesReplacementBetweenCheckAndRename) {
   for (bool during_rollback : {false, true}) {
@@ -1063,6 +1102,9 @@ std::string read_attribute(const fs::path &path) {
     throw Error("Missing test attribute");
   return value;
 }
+std::string file_acl(const fs::path &path);
+void set_test_acl(const fs::path &path);
+
 TEST(PatchPublication, MacAttributesAndResourceForkSurviveUpdatesMovesAndRollback) {
   // Include non-text bytes and force the resource-fork verifier to cross a block boundary.
   const std::string fork = std::string(65539, 'q') + binary_value;
@@ -1081,6 +1123,9 @@ TEST(PatchPublication, MacAttributesAndResourceForkSurviveUpdatesMovesAndRollbac
       output.close();
       ASSERT_TRUE(output);
     }
+    ASSERT_NO_FATAL_FAILURE(set_test_acl(src));
+    ASSERT_EQ(::chmod(src.c_str(), 0444), 0);
+    const auto acl = file_acl(src);
     ControlledPatchOps ops;
     const auto change = move_file(src, dst);
     if (action == "rollback") {
@@ -1106,6 +1151,8 @@ TEST(PatchPublication, MacAttributesAndResourceForkSurviveUpdatesMovesAndRollbac
     EXPECT_EQ(files.read(result), action == "rollback" ? "original\n" : "edited\n");
     EXPECT_EQ(read_attribute(result), binary_value);
     EXPECT_EQ(files.read(result / "..namedfork/rsrc"), fork);
+    EXPECT_EQ(permissions(result), 0444);
+    EXPECT_EQ(file_acl(result), acl);
   }
 }
 struct CorruptStagedAttribute : PatchFileOps {

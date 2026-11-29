@@ -349,6 +349,67 @@ class ArchivePublication(unittest.TestCase):
         self.assertEqual(archive.with_name(archive.name + ".sha256").read_text(),
                          file_hash(archive) + "  " + self.archive.name + "\n")
 
+    def test_retention_keeps_current_and_previous_and_expires_reader_grace(self):
+        third = self.root / "third"
+        third.write_bytes(b"third archive")
+        distribution.publish_archive(self.old, self.archive)
+        pinned = self.archive.resolve(strict=True)
+        store = pinned.parent.parent
+        distribution.publish_archive(self.new, self.archive)
+        previous = self.archive.resolve(strict=True)
+        now = pinned.parent.stat().st_mtime + 60
+        grace = distribution.GENERATION_GRACE
+        stale = store / ".stage-abandoned"
+        stale.mkdir()
+        os.utime(stale, (now - grace - 30, now - grace - 30))
+        unknown = store / ("a" * 64)
+        unknown.mkdir()
+        (unknown / "non-package-file").write_text("keep")
+        os.utime(unknown, (now - grace - 30, now - grace - 30))
+        linked_stage = store / ".stage-link"
+        linked_stage.symlink_to(unknown, target_is_directory=True)
+        with patch.object(distribution.time, "time", return_value=now):
+            distribution.publish_archive(third, self.archive)
+        self.check_pair(pinned, b"old archive")
+        self.assertFalse(stale.exists())
+        self.assertTrue(linked_stage.is_symlink())
+        # Publishing the same generation still performs collection.
+        with patch.object(distribution.time, "time", return_value=now + grace - 1):
+            distribution.publish_archive(third, self.archive)
+        self.check_pair(pinned, b"old archive")
+        os.utime(previous.parent, (now - grace, now - grace))
+        with patch.object(distribution.time, "time", return_value=now + grace + 1):
+            distribution.publish_archive(third, self.archive)
+        self.assertFalse(pinned.parent.exists())
+        self.check_pair(previous, b"new archive")
+        self.check_pair(self.archive, b"third archive")
+        self.assertEqual((unknown / "non-package-file").read_text(), "keep")
+
+    def test_interrupted_selection_defers_generation_pruning(self):
+        third = self.root / "third"
+        third.write_bytes(b"third archive")
+        distribution.publish_archive(self.old, self.archive)
+        pinned = self.archive.resolve(strict=True)
+        distribution.publish_archive(self.new, self.archive)
+        current = self.archive.resolve(strict=True)
+        publish = distribution.replace_link
+
+        def interrupted(scratch, destination, target):
+            if destination.name == "current":
+                raise OSError("injected interruption before selection")
+            publish(scratch, destination, target)
+
+        with patch.object(distribution, "replace_link", side_effect=interrupted):
+            with self.assertRaisesRegex(OSError, "injected interruption"):
+                distribution.publish_archive(third, self.archive)
+        self.assertEqual(self.archive.resolve(strict=True), current)
+        os.utime(pinned.parent, (0, 0))
+        distribution.publish_archive(self.new, self.archive)
+        self.check_pair(pinned, b"old archive")
+        distribution.publish_archive(third, self.archive)
+        self.check_pair(current, b"new archive")
+        self.check_pair(self.archive, b"third archive")
+
     def test_legacy_mismatch_is_preserved(self):
         self.archive.write_bytes(b"legacy")
         self.checksum.write_bytes(b"bad")

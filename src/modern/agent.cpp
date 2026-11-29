@@ -2,6 +2,7 @@
 #include "codet/computer.hpp"
 #include "codet/context.hpp"
 #include "codet/core.hpp"
+#include "codet/detail/cleanup_diagnostics.hpp"
 #include "codet/output.hpp"
 #include "codet/prompt.hpp"
 #include "codet/support.hpp"
@@ -409,7 +410,7 @@ RunResult Agent::run_impl(Session &session, const std::string &prompt, const Can
       report_diagnostic(diagnostics_, "Turn status update failed: " + std::string(e.what()));
     }
   };
-  bool soft_failed = false, turn_complete = false;
+  bool soft_failed = false, turn_complete = false, hook_stopped = false;
   try {
     const auto submitted = tools_.run_hooks("UserPromptSubmit",
                                             {{"hook_event_name", "UserPromptSubmit"},
@@ -837,6 +838,15 @@ RunResult Agent::run_impl(Session &session, const std::string &prompt, const Can
         portable_messages(normalized, session.id, call.name);
         tool = std::move(normalized.front());
         state_.complete_tool(session, call, std::move(tool));
+        hook_stopped = result.metadata.contains("hook_stop");
+        detail::secondary_diagnostic([&] {
+          if (result.metadata.value("post_tool_use_skipped", false))
+            report_diagnostic(diagnostics_, "Patch applied. Cancellation skipped PostToolUse.");
+          if (result.metadata.value("recovery", "") == "rollback_incomplete" &&
+              result.metadata.contains("capture_error"))
+            report_diagnostic(diagnostics_, "Could not archive the patch recovery report. "
+                                            "The full report is in the session record.");
+        });
         const auto bytes = batch_result_bytes(session.messages.back(), call, tools_);
         protected_bytes += bytes;
         retained_bytes += bytes;
@@ -852,7 +862,7 @@ RunResult Agent::run_impl(Session &session, const std::string &prompt, const Can
         if (result.failure_after_completion)
           std::rethrow_exception(result.failure_after_completion);
         cancel.check();
-        if (result.metadata.contains("hook_stop"))
+        if (hook_stopped)
           throw HookFailure("Stopped by control hook: " +
                             result.metadata.at("hook_stop").get<std::string>());
       }
@@ -866,7 +876,7 @@ RunResult Agent::run_impl(Session &session, const std::string &prompt, const Can
     recover(e.code == 130 ? "interrupted" : "failed");
     const auto *provider_error = dynamic_cast<const ProviderError *>(&e);
     auto details = provider_error ? provider_error->details() : Json{{"message", e.what()}};
-    if (dynamic_cast<const HookFailure *>(&e))
+    if (hook_stopped || dynamic_cast<const HookFailure *>(&e))
       details["hook_failure"] = true;
     emit({{"type", "turn.failed"}, {"error", details}});
     throw;
@@ -874,7 +884,10 @@ RunResult Agent::run_impl(Session &session, const std::string &prompt, const Can
     if (turn_complete)
       throw;
     recover("failed");
-    emit({{"type", "turn.failed"}, {"error", {{"message", e.what()}}}});
+    Json details = {{"message", e.what()}};
+    if (hook_stopped)
+      details["hook_failure"] = true;
+    emit({{"type", "turn.failed"}, {"error", details}});
     throw Error(safe_text(e.what()));
   }
 }

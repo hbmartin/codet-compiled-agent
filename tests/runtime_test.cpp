@@ -534,6 +534,7 @@ struct PatchReceipt : Runtime {
   PatchReceiptFiles patch_files;
   Recording jobs;
   Json item;
+  std::vector<std::string> diagnostics;
   std::string session_id;
   void SetUp() override {
     Runtime::SetUp();
@@ -546,6 +547,8 @@ struct PatchReceipt : Runtime {
     config.tool_output_limit = 256;
   }
   void interrupted_patch(const std::string &body) {
+    item = Json();
+    diagnostics.clear();
     StateStore store(config.home);
     auto session = store.create();
     session_id = session.id;
@@ -553,11 +556,14 @@ struct PatchReceipt : Runtime {
     OneCall provider;
     provider.tool = {
         "patch-once", "apply_patch", {{"patch", "*** Begin Patch\n" + body + "*** End Patch"}}};
-    Agent agent(config, provider, tools, store, [&](const Json &event) {
-      if (event.at("type") == "item.completed" &&
-          event.at("item").value("id", "") == provider.tool.id)
-        item = event.at("item");
-    });
+    Agent agent(
+        config, provider, tools, store,
+        [&](const Json &event) {
+          if (event.at("type") == "item.completed" &&
+              event.at("item").value("id", "") == provider.tool.id)
+            item = event.at("item");
+        },
+        [&](const std::string &text) { diagnostics.push_back(text); });
     try {
       agent.run(session, "apply once", cancel);
       FAIL() << "expected interrupted turn";
@@ -591,6 +597,12 @@ struct PatchReceipt : Runtime {
   }
 };
 TEST_F(PatchReceipt, SuccessfulFinalSyncIsJournaledBeforePendingCancellation) {
+  config.hooks["PostToolUse"] =
+      Json::array({{{"matcher", "apply_*"}, {"command", "observe patch"}}});
+  jobs.hook = [](const ProcessSpec &) {
+    ADD_FAILURE() << "Ran PostToolUse after receiving cancellation";
+    return ProcessResult{};
+  };
   const auto target = config.cwd / "once";
   patch_files.synced = [&](const fs::path &path) {
     if (path == config.cwd && fs::exists(target)) {
@@ -608,6 +620,8 @@ TEST_F(PatchReceipt, SuccessfulFinalSyncIsJournaledBeforePendingCancellation) {
   const auto receipt = Json::parse(session.messages.back().text);
   EXPECT_FALSE(receipt.at("is_error"));
   EXPECT_EQ(receipt.at("metadata").at("paths"), Json::array({target.string()}));
+  EXPECT_TRUE(receipt.at("metadata").at("post_tool_use_skipped"));
+  EXPECT_THAT(diagnostics, Contains(HasSubstr("Cancellation skipped PostToolUse")));
   EXPECT_THAT(receipt.at("content").get<std::string>(), HasSubstr("Applied 1"));
   Tools tools(config, patch_files, jobs, http, clock);
   EXPECT_THAT(resume(reopened, session, tools), HasSubstr("Applied 1"));
@@ -655,6 +669,7 @@ TEST_F(PatchReceipt, InterruptedRollbackReportIsReadableByTheResumedProvider) {
       EXPECT_TRUE(ref.empty());
       if (patch_files.fail_archive) {
         EXPECT_EQ(result.at("metadata").at("capture_error"), "injected archive failure");
+        EXPECT_THAT(diagnostics, Contains(HasSubstr("The full report is in the session record")));
       }
     }
     const auto report = result.at("content").get<std::string>();
@@ -677,6 +692,83 @@ TEST_F(PatchReceipt, InterruptedRollbackReportIsReadableByTheResumedProvider) {
       EXPECT_THAT(read.content, HasSubstr(saved));
     }
   }
+}
+TEST_F(PatchReceipt, IncompleteRollbackJournalsRecoveryAndPropagatesAllocationFailure) {
+  const auto src = config.cwd / "source", dst = config.cwd / "destination";
+  files.atomic_write(src, "original\n");
+  patch_files.synced = [&](const fs::path &path) {
+    if (path == config.cwd && fs::exists(dst) && !fs::exists(src)) {
+      files.atomic_write(src, "competing\n");
+      throw std::bad_alloc();
+    }
+  };
+  config.max_turns = 2;
+  config.tool_output_limit = 8192;
+  config.hooks["PostToolUseFailure"] = Json::array({{{"command", "observe failure"}}});
+  jobs.hook = [](const ProcessSpec &) {
+    ADD_FAILURE() << "Ran a hook during a fatal resource failure";
+    return ProcessResult{};
+  };
+  StateStore state(config.home);
+  auto session = state.create();
+  OneCall provider;
+  provider.tool = {"patch-once",
+                   "apply_patch",
+                   {{"patch", "*** Begin Patch\n*** Update File: source\n*** Move to: "
+                              "destination\n@@\n-original\n+edited\n*** End Patch"}}};
+  Tools tools(config, patch_files, jobs, http, clock);
+  Agent agent(config, provider, tools, state, {});
+  try {
+    agent.run(session, "apply once", cancel);
+    FAIL() << "expected a fatal turn failure";
+  } catch (const Error &error) {
+    EXPECT_STREQ(error.what(), std::bad_alloc().what());
+  }
+  EXPECT_EQ(provider.requests, 1u);
+  EXPECT_EQ(files.read(src), "competing\n");
+  EXPECT_EQ(files.read(dst), "edited\n");
+  const auto recovered = state.load_id(session.id);
+  const auto result = Json::parse(recovered.messages.back().text);
+  ASSERT_EQ(recovered.messages.back().tool_call_id, "patch-once");
+  EXPECT_EQ(result.at("metadata").at("recovery"), "rollback_incomplete");
+  const auto report = result.at("content").get<std::string>();
+  constexpr std::string_view label = "(before-image: ";
+  const auto offset = report.find(label);
+  ASSERT_NE(offset, std::string::npos);
+  ASSERT_EQ(report.back(), ')');
+  const auto begin = offset + label.size();
+  EXPECT_EQ(files.read(report.substr(begin, report.size() - begin - 1)), "original\n");
+}
+
+TEST_F(PatchReceipt, PendingInterruptPreservesCompletedHookStopInTurnFailure) {
+  config.hooks["PostToolUse"] = Json::array({{{"command", "stop here"}}});
+  jobs.hook = [](const ProcessSpec &) {
+    return ProcessResult{0, R"({"continue":false,"stopReason":"stopped by fixture"})"};
+  };
+  StateStore state(config.home);
+  auto session = state.create();
+  Tools tools(config, files, jobs, http, clock);
+  OneCall provider;
+  provider.tool = call("apply_patch", {{"patch", "*** Begin Patch\n*** Add File: once\n+kept\n"
+                                                 "*** End Patch"}});
+  Json failure;
+  Agent agent(config, provider, tools, state, [&](const Json &event) {
+    if (event.at("type") == "item.completed" && event.at("item").at("id") == provider.tool.id) {
+      EXPECT_THAT(event.at("item").at("metadata").at("hook_stop").get<std::string>(),
+                  HasSubstr("stopped by fixture"));
+      cancel.requested = true;
+    }
+    if (event.at("type") == "turn.failed")
+      failure = event.at("error");
+  });
+  try {
+    agent.run(session, "apply once", cancel);
+    FAIL() << "expected an interrupted turn";
+  } catch (const Error &error) {
+    EXPECT_EQ(error.code, 130);
+  }
+  EXPECT_TRUE(failure.at("hook_failure"));
+  EXPECT_EQ(files.read(config.cwd / "once"), "kept\n");
 }
 TEST_F(PatchReceipt, IncompleteRollbackRunsTheOrdinaryFailureHookWithoutCancellation) {
   const auto src = config.cwd / "source", dst = config.cwd / "destination",

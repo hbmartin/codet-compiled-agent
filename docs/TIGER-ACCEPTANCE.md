@@ -2,7 +2,7 @@
 
 Run these checks on the G4 with 512 MB RAM. The build host never executes the PPC application or test executable.
 
-On the packaging host, the public archive and checksum names follow a per-variant `current` link. To verify or copy a pair while another build is publishing, resolve the archive once with `Path(archive).resolve(strict=True)` in Python. Read that path and its adjacent `.sha256` file from the same generation directory. Publishers retain earlier generations so a pinned reader can finish.
+On the packaging host, the public archive and checksum names follow a per-variant `current` link. To verify or copy a pair while another build is publishing, resolve the archive once with `Path(archive).resolve(strict=True)` in Python. Read that path and its adjacent `.sha256` file from the same generation directory. Publishers keep the current and previous generations, then give readers at least seven more days after a generation leaves that pair. Later publications reclaim expired generations and abandoned staging directories. Copy both files to a separate directory for longer retention.
 
 Choose the instructions matching your archive:
 
@@ -182,7 +182,7 @@ The reliability bundle also includes `codet_persistence_bench`. The acceptance s
 
 ## Patch publication on HFS+
 
-From the unpacked bundle, substitute your writable HFS+ volume for `/Volumes/TigerTest`. Run the following commands together so the GoogleTest fixtures create their files on that volume.
+From the unpacked bundle, substitute your writable, ACL-enabled HFS+ volume for `/Volumes/TigerTest`. Run the following commands as an ordinary user so the GoogleTest fixtures exercise read-only modes and create their files on that volume.
 
 ```sh
 (
@@ -190,8 +190,8 @@ From the unpacked bundle, substitute your writable HFS+ volume for `/Volumes/Tig
   export TMPDIR
   df -P "$TMPDIR" || exit 1
   diskutil info /Volumes/TigerTest || exit 1
-  ./codet_tests --gtest_filter='PatchPublication.*'
+  ./codet_tests --gtest_filter='PatchPublication.*:PatchMetadataPolicy.*:PatchReceipt.*:Fixture.CredentialLockUnlocksWhileAForkedChildStillHoldsTheDescriptor'
 )
 ```
 
-Record the filesystem, volume format and ACL settings with the result. Exercise an edited move within that volume and to a second writable HFS+ volume, including newly created destination directories. Compare data, mode, extended attributes, resource fork and ACL before and after. Confirm that Add and Move preserve a destination created while approval is pending. Interrupt a move after destination publication and check that a complete named copy remains. Host process-interruption tests cover ordering. Power interruption and volume-specific sync behavior require separate target verification.
+Record the filesystem, volume format and ACL settings with the result. The fixtures cover read-only Update and Move with metadata, safe rollback after an injected post-link read error, and recovery when a competing writer changes the file. Exercise an edited move within that volume and to a second writable HFS+ volume, including newly created destination directories. Compare data, mode, extended attributes, resource fork and ACL before and after. Confirm that Add and Move preserve a destination created while approval is pending. Interrupt a move after destination publication and check that a complete named copy remains. Host process-interruption tests cover ordering. Power interruption and volume-specific sync behavior require separate target verification.

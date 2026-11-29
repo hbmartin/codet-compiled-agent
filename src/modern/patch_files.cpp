@@ -1,4 +1,5 @@
 #include "codet/patch.hpp"
+#include "codet/process_control.hpp"
 #include "codet/support.hpp"
 #include <algorithm>
 #include <array>
@@ -157,15 +158,42 @@ struct FileVersion {
 
 using SourceVersions = std::map<std::pair<dev_t, ino_t>, FileVersion>;
 
-[[noreturn]] void rollback_error(const std::exception_ptr &primary, const std::string &failure) {
+std::exception_ptr fatal_patch_failure(const std::exception_ptr &failure) {
+  try {
+    std::rethrow_exception(failure);
+  } catch (const IncompletePatchRollback &error) {
+    return error.fatal_failure;
+  } catch (...) {
+    return fatal(failure) ? failure : std::exception_ptr{};
+  }
+}
+
+[[noreturn]] void rollback_error(const std::exception_ptr &primary, const std::string &failure,
+                                 const std::exception_ptr &undo_failure) {
+  auto deferred = fatal_patch_failure(primary);
+  if (!deferred)
+    deferred = undo_failure;
+  const auto describe = [&](const char *message, int code, const std::exception_ptr &cause) {
+    try {
+      return IncompletePatchRollback(std::string(message) +
+                                         "\nPatch rollback needs attention:" + failure,
+                                     code, cause, deferred);
+    } catch (...) {
+      if (deferred)
+        std::rethrow_exception(deferred);
+      throw;
+    }
+  };
   try {
     std::rethrow_exception(primary);
+  } catch (const IncompletePatchRollback &error) {
+    throw describe(error.what(), error.code, error.cause);
   } catch (const Error &error) {
-    throw IncompletePatchRollback(
-        std::string(error.what()) + "\nPatch rollback needs attention:" + failure, error.code);
+    throw describe(error.what(), error.code, primary);
   } catch (const std::exception &error) {
-    throw IncompletePatchRollback(std::string(error.what()) +
-                                  "\nPatch rollback needs attention:" + failure);
+    throw describe(error.what(), 1, primary);
+  } catch (...) {
+    throw describe("Unknown patch failure", 1, primary);
   }
 }
 
@@ -208,8 +236,11 @@ public:
       ops.sync_directory(path.parent_path());
     } catch (const std::exception &error) {
       keep();
-      rollback_error(primary, "\n" + std::string(context) + path.string() + "; retained at " +
-                                  retired.string() + ": " + error.what());
+      const auto undo_failure = fatal_patch_failure(std::current_exception());
+      rollback_error(primary,
+                     "\n" + std::string(context) + path.string() + "; retained at " +
+                         retired.string() + ": " + error.what(),
+                     undo_failure);
     }
   }
 };
@@ -253,7 +284,38 @@ void replace_verified(const fs::path &path, Stage &displaced, FileVersion &expec
   }
 }
 
-void create_parents(const fs::path &parent, const PatchFileOps &ops) {
+class CreatedParents {
+  struct Entry {
+    fs::path path;
+    struct stat identity {};
+    bool created = false;
+  };
+  std::vector<Entry> entries_;
+  bool committed_ = false;
+
+public:
+  void create(const fs::path &path) {
+    auto &entry = entries_.emplace_back(Entry{path});
+    if (fs::create_directory(path) && ::lstat(path.c_str(), &entry.identity) == 0 &&
+        S_ISDIR(entry.identity.st_mode))
+      entry.created = true;
+  }
+  void commit() noexcept {
+    committed_ = true;
+  }
+  ~CreatedParents() {
+    if (committed_)
+      return;
+    for (auto it = entries_.rbegin(); it != entries_.rend(); ++it) {
+      struct stat current {};
+      if (it->created && ::lstat(it->path.c_str(), &current) == 0 && S_ISDIR(current.st_mode) &&
+          same_identity(it->identity, current))
+        (void)::rmdir(it->path.c_str());
+    }
+  }
+};
+
+void create_parents(const fs::path &parent, const PatchFileOps &ops, CreatedParents &created) {
   std::vector<fs::path> missing;
   for (auto path = parent; !fs::exists(path); path = path.parent_path()) {
     if (path.empty() || path == path.root_path())
@@ -261,13 +323,13 @@ void create_parents(const fs::path &parent, const PatchFileOps &ops) {
     missing.push_back(path);
   }
   for (auto it = missing.rbegin(); it != missing.rend(); ++it) {
-    fs::create_directory(*it);
+    created.create(*it);
     ops.sync_directory(it->parent_path());
   }
 }
 
 #if defined(__APPLE__) || defined(__linux__)
-[[noreturn]] void metadata_error(const char *message, const fs::path &path, int reason) {
+[[noreturn]] void metadata_error(const std::string &message, const fs::path &path, int reason) {
   throw std::system_error(reason, std::generic_category(),
                           std::string(message) + " " + path.string());
 }
@@ -289,8 +351,9 @@ ssize_t get_attribute(int fd, const char *name, void *buffer, size_t size) {
 
 size_t attr_size(int fd, const std::string &name, const fs::path &path) {
   const auto n = get_attribute(fd, name.c_str(), nullptr, 0);
+  const int failure = errno;
   if (n < 0)
-    metadata_error("Read patch attribute in", path, errno);
+    metadata_error("Read patch attribute " + name + " in", path, failure);
   return static_cast<size_t>(n);
 }
 std::set<std::string> attr_names(int fd, const fs::path &path) {
@@ -322,11 +385,12 @@ std::set<std::string> attr_names(int fd, const fs::path &path) {
 std::string attribute(int fd, const std::string &name, const fs::path &path) {
   const auto n = attr_size(fd, name, path);
   if (n > size_t{1024} * 1024)
-    metadata_error("Attribute too large to preserve:", path, E2BIG);
+    metadata_error("Attribute " + name + " too large to preserve in", path, E2BIG);
   std::string value(n, '\0');
   const auto got = get_attribute(fd, name.c_str(), value.data(), n);
+  const int failure = errno;
   if (got != static_cast<ssize_t>(n))
-    metadata_error("Cannot read attribute:", path, got < 0 ? errno : ERANGE);
+    metadata_error("Cannot read attribute " + name + " in", path, got < 0 ? failure : ERANGE);
   return value;
 }
 #endif
@@ -555,10 +619,10 @@ struct Prepared {
   std::unique_ptr<Stage> backup, staged;
   FileVersion *original = nullptr;
   FileVersion replacement;
-  bool published = false, retired = false, unreadable_add = false;
+  bool published = false, publication_verified = false, retired = false, unreadable_add = false;
 
   Prepared(const PatchChange &c, const PatchFileOps &o) : change(c), ops(o), replacement(o) {}
-  void prepare(SourceVersions &sources, const Cancellation &cancel) {
+  void prepare(SourceVersions &sources, CreatedParents &parents, const Cancellation &cancel) {
     const auto &src = change.source, &dst = change.destination;
     if (!src.empty()) {
       const auto status = inspect(src);
@@ -600,12 +664,16 @@ struct Prepared {
       return;
     if (change.after.size() > size_t{16} * 1024 * 1024)
       throw Error("Write exceeds 16 MiB limit");
-    create_parents(dst.parent_path(), ops);
+    create_parents(dst.parent_path(), ops, parents);
     staged = std::make_unique<Stage>(dst.parent_path());
     // The stage directory is private. Let open apply the process umask to a new file.
     Descriptor out(::open(staged->file.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644));
     if (out.fd < 0)
       io_error("Create staged patch file", dst);
+#ifdef __APPLE__
+    if (backup && ::fchmod(out.fd, 0600))
+      io_error("Set private patch stage mode for", dst);
+#endif
     write_bytes(out.fd, change.after.data(), change.after.size(), staged->file);
     if (backup) {
       const auto &status = original->status;
@@ -613,13 +681,25 @@ struct Prepared {
       if (input.fd < 0)
         io_error("Open patch before-image", src);
       struct stat created {};
+#ifndef __APPLE__
       if (::fstat(out.fd, &created) ||
           ((created.st_uid != status.st_uid || created.st_gid != status.st_gid) &&
            ::fchown(out.fd, status.st_uid, status.st_gid)) ||
           ::fchmod(out.fd, status.st_mode & 0777))
         io_error("Preserve patch permissions on", dst);
+#endif
       try {
         ops.preserve_metadata(backup->file, input.fd, staged->file, out.fd, cancel);
+#ifdef __APPLE__
+        if (::fstat(out.fd, &created) ||
+            ((created.st_uid != status.st_uid || created.st_gid != status.st_gid) &&
+             ::fchown(out.fd, status.st_uid, status.st_gid)) ||
+            ::fchmod(out.fd, status.st_mode & 0777))
+          io_error("Preserve patch permissions on", dst);
+        if (acl_text(out.fd, dst) != acl_text(input.fd, src) &&
+            ::fcopyfile(input.fd, out.fd, nullptr, COPYFILE_ACL))
+          io_error("Copy patch ACL to", dst);
+#endif
       } catch (const std::system_error &error) {
         throw Error("Preserving metadata for " + src.string() + ": " + error.what());
       } catch (const Error &error) {
@@ -648,8 +728,14 @@ struct Prepared {
       // a later rollback cannot prove its contents and metadata are still ours.
       unreadable_add = true;
     } else {
-      replacement.metadata =
-          read_metadata(ops, staged->file, out.fd, cancel, MetadataRead::strict, nullptr);
+      try {
+        replacement.metadata =
+            read_metadata(ops, staged->file, out.fd, cancel, MetadataRead::strict, nullptr);
+      } catch (const Error &error) {
+        if (error.code == 130)
+          throw;
+        throw Error("Verifying metadata for " + dst.string() + ": " + error.what(), error.code);
+      }
       if (original && !original->metadata.matches(replacement.metadata))
         throw Error("Cannot verify staged patch metadata: " + dst.string());
     }
@@ -671,6 +757,7 @@ struct Prepared {
       } else {
         replacement.record_publication(dst, src.empty() || src == dst);
       }
+      publication_verified = true;
       cancel.check();
       ops.sync_directory(dst.parent_path());
     }
@@ -700,6 +787,8 @@ struct Prepared {
     if (published) {
       if (unreadable_add)
         throw Error("Cannot verify unreadable patch addition for rollback: " + dst.string());
+      if (!publication_verified)
+        replacement.record_namespace_change(dst, undo);
       (void)replacement.verify(dst, undo, VersionCheck::rollback_destination, MetadataRead::strict);
       if (src == dst) {
         original->verify(backup->file, undo);
@@ -761,9 +850,12 @@ void PatchFileOps::preserve_metadata(const fs::path &source, int source_fd, cons
   // Apple's copyfile can silently skip some attributes. Copy and check each named value.
   const auto names = attr_names(source_fd, source);
   const auto inherited = attr_names(staged_fd, staged);
-  for (const auto &name : inherited)
-    if (!names.count(name) && ::fremovexattr(staged_fd, name.c_str(), 0))
-      io_error("Remove inherited staged attribute", staged);
+  for (const auto &name : inherited) {
+    if (!names.count(name) && ::fremovexattr(staged_fd, name.c_str(), 0)) {
+      const int failure = errno;
+      metadata_error("Remove inherited attribute " + name + " on", staged, failure);
+    }
+  }
   for (const auto &name : names) {
     cancel.check();
     if (name == "com.apple.ResourceFork") {
@@ -771,14 +863,12 @@ void PatchFileOps::preserve_metadata(const fs::path &source, int source_fd, cons
     } else {
       const auto value = attribute(source_fd, name, source);
       if ((!inherited.count(name) || attribute(staged_fd, name, staged) != value) &&
-          ::fsetxattr(staged_fd, name.c_str(), value.data(), value.size(), 0, 0))
-        io_error("Copy patch attribute to", staged);
+          ::fsetxattr(staged_fd, name.c_str(), value.data(), value.size(), 0, 0)) {
+        const int failure = errno;
+        metadata_error("Copy attribute " + name + " to", staged, failure);
+      }
     }
   }
-  const auto acl = acl_text(source_fd, source);
-  if (acl_text(staged_fd, staged) != acl &&
-      ::fcopyfile(source_fd, staged_fd, nullptr, COPYFILE_ACL))
-    io_error("Copy patch ACL to", staged);
 #elif defined(__linux__)
   cancel.check();
   preserve_linux_attributes(source, source_fd, staged, staged_fd, cancel);
@@ -806,13 +896,14 @@ void publish_native_patch(const std::vector<PatchChange> &changes, const Cancell
   // Each operation owns its recovery names, but multiple names can address one
   // source inode. Share its verified ctime through forward and reverse operations.
   SourceVersions sources;
+  CreatedParents parents;
   cancel.check();
   std::vector<Prepared> prepared;
   prepared.reserve(changes.size());
   for (const auto &change : changes) {
     cancel.check();
     prepared.emplace_back(change, ops);
-    prepared.back().prepare(sources, cancel);
+    prepared.back().prepare(sources, parents, cancel);
   }
   try {
     // Each commit checks cancellation before its final directory sync. Once
@@ -824,22 +915,37 @@ void publish_native_patch(const std::vector<PatchChange> &changes, const Cancell
   } catch (...) {
     const auto primary = std::current_exception();
     std::string failures;
+    std::exception_ptr undo_failure, reporting_failure;
     for (auto it = prepared.rbegin(); it != prepared.rend(); ++it) {
       try {
         it->rollback();
       } catch (const std::exception &error) {
-        failures += "\n" + it->change.source.string() + " -> " + it->change.destination.string() +
-                    ": " + error.what();
-        if (it->backup) {
+        if (it->backup)
           it->backup->keep();
-          failures += " (before-image: " + it->backup->file.string() + ")";
+        if (!undo_failure)
+          undo_failure = fatal_patch_failure(std::current_exception());
+        if (!reporting_failure) {
+          try {
+            failures += "\n" + it->change.source.string() + " -> " +
+                        it->change.destination.string() + ": " + error.what();
+            if (it->backup)
+              failures += " (before-image: " + it->backup->file.string() + ")";
+          } catch (...) {
+            reporting_failure = std::current_exception();
+          }
         }
       }
     }
+    if (reporting_failure) {
+      const auto primary_fatal = fatal_patch_failure(primary);
+      std::rethrow_exception(primary_fatal ? primary_fatal
+                                           : (undo_failure ? undo_failure : reporting_failure));
+    }
     if (!failures.empty())
-      rollback_error(primary, failures);
+      rollback_error(primary, failures, undo_failure);
     std::rethrow_exception(primary);
   }
+  parents.commit();
 }
 
 void FileSystem::publish_patch(const std::vector<PatchChange> &, const Cancellation &) {

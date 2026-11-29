@@ -228,6 +228,42 @@ TEST_F(Fixture, CredentialRefreshRotatesAndPersistsTokens) {
   EXPECT_EQ(c.codex(http, cancel)["access_token"], "new");
   EXPECT_EQ(c.load()["codex"]["refresh_token"], "rotated");
 }
+TEST_F(Fixture, CredentialLockUnlocksWhileAForkedChildStillHoldsTheDescriptor) {
+  write("tokens.json", R"({"access_token":"old","refresh_token":"refresh","expires_at":1})");
+  CredentialStore store(config.home, files, clock);
+  store.import(config.cwd / "tokens.json");
+  int gate[2];
+  ASSERT_EQ(::pipe(gate), 0);
+  pid_t child = -1;
+  EXPECT_CALL(http, perform(_, _, _))
+      .WillOnce(Invoke([&](const HttpRequest &, const Cancellation &, const ChunkSink &) {
+        child = ::fork();
+        if (child == 0) {
+          ::close(gate[1]);
+          char token;
+          ssize_t result;
+          do {
+            result = ::read(gate[0], &token, 1);
+          } while (result < 0 && errno == EINTR);
+          ::_exit(result == 0 ? 0 : 1);
+        }
+        EXPECT_GT(child, 0);
+        return HttpResponse{200, R"({"access_token":"new","refresh_token":"rotated"})"};
+      }));
+  EXPECT_NO_THROW(EXPECT_EQ(store.codex(http, cancel)["access_token"], "new"));
+  ::close(gate[0]);
+  const int fd = ::open((config.home / "auth.lock").c_str(), O_RDWR);
+  EXPECT_GE(fd, 0);
+  if (fd >= 0) {
+    EXPECT_EQ(::flock(fd, LOCK_EX | LOCK_NB), 0);
+    ::close(fd);
+  }
+  ::close(gate[1]);
+  int status = 0;
+  ASSERT_TRUE(codet::test::wait_helper(child, status));
+  ASSERT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(WEXITSTATUS(status), 0);
+}
 TEST_F(Fixture, ExpiredCredentialsAndFailedRefreshLeaveStoredTokensIntact) {
   CredentialStore creds(config.home, files, clock);
   write("tokens.json", R"({"access_token":"expired","expires_at":1})");
