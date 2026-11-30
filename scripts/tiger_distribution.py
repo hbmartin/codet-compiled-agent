@@ -198,10 +198,24 @@ def archive_checksum_matches(path, expected):
             and path.read_bytes() == expected)
 
 
+def archive_generation_members(path, expected):
+    members = {entry.name for entry in path.iterdir()}
+    if members == expected | {".DS_Store"}:
+        try:
+            status = (path / ".DS_Store").lstat()
+        except FileNotFoundError:
+            # Finder can remove its sidecar without taking the publication lock.
+            return expected
+        if stat.S_ISREG(status.st_mode):
+            return expected
+    return members
+
+
 def store_generation(archive, store, scratch, name):
     digest = file_hash(archive)
     generation = store / digest
     checksum_name = name + ".sha256"
+    expected = {name, checksum_name}
     checksum = (digest + "  " + name + "\n").encode()
     invalid = "Invalid stored archive generation: " + str(generation)
     try:
@@ -211,15 +225,10 @@ def store_generation(archive, store, scratch, name):
     else:
         if not stat.S_ISDIR(status.st_mode):
             raise ValueError(invalid)
-        members = {entry.name for entry in generation.iterdir()}
-    expected = {name, checksum_name}
+        members = archive_generation_members(generation, expected)
     missing = expected - members
-    extras = members - expected
-    if (extras == {".DS_Store"} and not missing
-            and stat.S_ISREG((generation / ".DS_Store").lstat().st_mode)):
-        extras.clear()
     stored_archive, stored_checksum = generation / name, generation / checksum_name
-    if (extras
+    if (members - expected
             or (name in members and (not stat.S_ISREG(stored_archive.lstat().st_mode)
                                     or file_hash(stored_archive) != digest))
             or (checksum_name in members and not archive_checksum_matches(stored_checksum, checksum))):
@@ -245,12 +254,15 @@ def store_generation(archive, store, scratch, name):
         missing_name = missing.pop()
         destination = generation / missing_name
         try:
-            destination.lstat()
-        except FileNotFoundError:
-            os.rename(candidate / missing_name, destination)
-        else:
+            os.link(candidate / missing_name, destination)
+        except FileExistsError as error:
             raise FileExistsError(errno.EEXIST, "Archive generation member appeared during repair",
-                                  destination)
+                                  destination) from error
+        except OSError as error:
+            if error.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):
+                raise OSError(error.errno, "Archive generation repair requires hard links",
+                              destination) from error
+            raise
         sync_path(generation)
     else:
         # Rename a complete pair into place, also replacing an empty legacy generation.
@@ -287,8 +299,9 @@ def archive_generation(path, name):
     if not re.fullmatch(r"[0-9a-f]{64}", path.name):
         return False
     archive, checksum = path / name, path / (name + ".sha256")
+    members = {archive.name, checksum.name}
     expected = (path.name + "  " + name + "\n").encode()
-    if {item.name for item in path.iterdir()} != {archive.name, checksum.name}:
+    if archive_generation_members(path, members) != members:
         return False
     return (stat.S_ISREG(archive.lstat().st_mode)
             and archive_checksum_matches(checksum, expected))
