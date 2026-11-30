@@ -13,6 +13,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 from dependency_paths import dependency_root
@@ -180,25 +181,59 @@ def sync_path(path):
         os.close(descriptor)
 
 
+def archive_checksum_matches(path, expected):
+    status = path.lstat()
+    return (stat.S_ISREG(status.st_mode) and status.st_size == len(expected)
+            and path.read_bytes() == expected)
+
+
 def store_generation(archive, store, scratch, name):
     digest = file_hash(archive)
     generation = store / digest
-    checksum = digest + "  " + name + "\n"
-    if not generation.exists():
-        candidate = scratch / "generation"
-        candidate.mkdir()
+    checksum_name = name + ".sha256"
+    checksum = (digest + "  " + name + "\n").encode()
+    invalid = "Invalid stored archive generation: " + str(generation)
+    try:
+        status = generation.lstat()
+    except FileNotFoundError:
+        members = set()
+    else:
+        if not stat.S_ISDIR(status.st_mode):
+            raise ValueError(invalid)
+        members = {entry.name for entry in generation.iterdir()}
+    expected = {name, checksum_name}
+    stored_archive, stored_checksum = generation / name, generation / checksum_name
+    if (members - expected
+            or (name in members and (not stat.S_ISREG(stored_archive.lstat().st_mode)
+                                    or file_hash(stored_archive) != digest))
+            or (checksum_name in members and not archive_checksum_matches(stored_checksum, checksum))):
+        raise ValueError(invalid)
+    missing = expected - members
+    if not missing:
+        # A previous repair may have inserted the final member before a sync failed.
+        sync_path(generation)
+        return digest
+
+    candidate = scratch / ("generation-" + digest)
+    candidate.mkdir()
+    if name in missing:
         shutil.copyfile(archive, candidate / name)
         if file_hash(candidate / name) != digest:
             raise ValueError("Archive changed during publication: " + str(archive))
-        (candidate / (name + ".sha256")).write_text(checksum)
         sync_path(candidate / name)
-        sync_path(candidate / (name + ".sha256"))
+    if checksum_name in missing:
+        (candidate / checksum_name).write_bytes(checksum)
+        sync_path(candidate / checksum_name)
+    if members:
+        # An older publisher could stop after deleting one member. Preserve the surviving file.
+        missing_name = missing.pop()
+        os.link(candidate / missing_name, generation / missing_name)
+        sync_path(generation)
+    else:
+        # Rename a complete pair into place, also replacing an empty legacy generation.
         sync_path(candidate)
         os.rename(candidate, generation)
         sync_path(store)
-    elif (file_hash(generation / name) != digest
-          or (generation / (name + ".sha256")).read_text() != checksum):
-        raise ValueError("Invalid stored archive generation: " + str(generation))
     return digest
 
 
@@ -232,11 +267,8 @@ def archive_generation(path, name):
     expected = (path.name + "  " + name + "\n").encode()
     if {item.name for item in path.iterdir()} != {archive.name, checksum.name}:
         return False
-    checksum_status = checksum.lstat()
     return (stat.S_ISREG(archive.lstat().st_mode)
-            and stat.S_ISREG(checksum_status.st_mode)
-            and checksum_status.st_size == len(expected)
-            and checksum.read_bytes() == expected)
+            and archive_checksum_matches(checksum, expected))
 
 
 def retirement_marker(store, digest):
@@ -249,6 +281,10 @@ def is_retirement_marker(status):
 
 def clear_retirement(marker):
     try:
+        if stat.S_ISDIR(marker.lstat().st_mode):
+            print(f"Could not clear Tiger archive retirement marker {marker}: is a directory",
+                  file=sys.stderr)
+            return
         marker.unlink()
     except FileNotFoundError:
         return
@@ -305,7 +341,7 @@ def prune_archive_store(store, scratch, name, current, previous):
                 if path.name.startswith(".stage-"):
                     if now - status.st_mtime_ns < grace:
                         continue
-                elif re.fullmatch(r"\.pruning-[0-9a-f]{64}", path.name):
+                elif re.fullmatch(r"\.pruning-[0-9a-f]{64}(?:-[0-9a-f]{32})?", path.name):
                     # A previous prune moved this generation out of the reader namespace.
                     sync_path(store)
                 else:
@@ -326,10 +362,8 @@ def prune_archive_store(store, scratch, name, current, previous):
                         continue
                     if now - retired.st_mtime_ns < grace or not archive_generation(path, name):
                         continue
-                    pending = path.with_name(".pruning-" + path.name)
-                    if os.path.lexists(pending):
-                        # The pending deletion is collected separately, even if it is incomplete.
-                        raise ValueError("Archive prune destination already exists: " + str(pending))
+                    pending = path.with_name(f".pruning-{path.name}-{uuid.uuid4().hex}")
+                    pending.mkdir()
                     path.rename(pending)
                     path = pending
                     sync_path(store)
