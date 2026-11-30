@@ -218,6 +218,7 @@ def store_generation(archive, store, scratch, name):
     expected = {name, checksum_name}
     checksum = (digest + "  " + name + "\n").encode()
     invalid = "Invalid stored archive generation: " + str(generation)
+    stored_archive, stored_checksum = generation / name, generation / checksum_name
     try:
         status = generation.lstat()
     except FileNotFoundError:
@@ -225,14 +226,17 @@ def store_generation(archive, store, scratch, name):
     else:
         if not stat.S_ISDIR(status.st_mode):
             raise ValueError(invalid)
-        members = archive_generation_members(generation, expected)
+        try:
+            members = archive_generation_members(generation, expected)
+            if (members - expected
+                    or (name in members and (not stat.S_ISREG(stored_archive.lstat().st_mode)
+                                            or file_hash(stored_archive) != digest))
+                    or (checksum_name in members and not archive_checksum_matches(stored_checksum, checksum))):
+                raise ValueError(invalid)
+        except FileNotFoundError as error:
+            raise FileNotFoundError(error.errno, "Archive generation changed during inspection. Retry publication.",
+                                    str(generation)) from error
     missing = expected - members
-    stored_archive, stored_checksum = generation / name, generation / checksum_name
-    if (members - expected
-            or (name in members and (not stat.S_ISREG(stored_archive.lstat().st_mode)
-                                    or file_hash(stored_archive) != digest))
-            or (checksum_name in members and not archive_checksum_matches(stored_checksum, checksum))):
-        raise ValueError(invalid)
     if not missing:
         # A previous repair may have inserted the final member before a sync failed.
         sync_path(generation)
@@ -256,13 +260,12 @@ def store_generation(archive, store, scratch, name):
         try:
             os.link(candidate / missing_name, destination)
         except FileExistsError as error:
-            raise FileExistsError(errno.EEXIST, "Archive generation member appeared during repair",
-                                  destination) from error
+            raise FileExistsError(error.errno, "Archive generation member appeared during repair",
+                                  str(destination)) from error
         except OSError as error:
-            if error.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):
-                raise OSError(error.errno, "Archive generation repair requires hard links",
-                              destination) from error
-            raise
+            reason = error.strerror or str(error)
+            raise OSError(error.errno, f"Could not install archive generation member by hard link ({reason})",
+                          str(destination)) from error
         sync_path(generation)
     else:
         # Rename a complete pair into place, also replacing an empty legacy generation.
@@ -349,6 +352,27 @@ def update_previous(previous, scratch, old):
     replace_link(scratch, previous, old)
 
 
+def remove_pruned_generation(path, name):
+    allowed = {name, name + ".sha256", ".DS_Store"}
+    # Anchor lookups and unlinks to the same directory even if its path changes.
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        entries = os.listdir(descriptor)
+        for entry in entries:
+            if entry not in allowed or not stat.S_ISREG(os.lstat(entry, dir_fd=descriptor).st_mode):
+                raise ValueError(f"Unexpected entry in parked archive generation: {entry!r}")
+        # A previous attempt may already have unlinked some members. An unlisted
+        # entry added during this pass will keep rmdir from removing the directory.
+        for entry in entries:
+            try:
+                os.unlink(entry, dir_fd=descriptor)
+            except FileNotFoundError:
+                continue
+        path.rmdir()
+    finally:
+        os.close(descriptor)
+
+
 def prune_archive_store(store, scratch, name, current, previous):
     # Equal pointers mean a prior process stopped between the two updates.
     # Keep every generation until a later switch establishes a distinct pair.
@@ -377,7 +401,10 @@ def prune_archive_store(store, scratch, name, current, previous):
                 if path.name.startswith(".stage-"):
                     if now - status.st_mtime_ns < grace:
                         continue
-                elif re.fullmatch(r"\.pruning-[0-9a-f]{64}(?:-[0-9a-f]{32})?", path.name):
+                    shutil.rmtree(path)
+                    removed = True
+                    continue
+                if re.fullmatch(r"\.pruning-[0-9a-f]{64}(?:-[0-9a-f]{32})?", path.name):
                     # A previous prune moved this generation out of the reader namespace.
                     sync_path(store)
                 else:
@@ -404,7 +431,7 @@ def prune_archive_store(store, scratch, name, current, previous):
                     path = pending
                     sync_path(store)
                     clear_retirement(marker)
-                shutil.rmtree(path)
+                remove_pruned_generation(path, name)
                 removed = True
             except (OSError, ValueError) as error:
                 print(f"Could not prune Tiger archive entry {path}: {error}", file=sys.stderr)

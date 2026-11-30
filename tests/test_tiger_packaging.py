@@ -700,22 +700,27 @@ class ArchivePublication(unittest.TestCase):
         store, digest = pinned.parent.parent, pinned.parent.name
         marker = distribution.retirement_marker(store, digest)
         prefix = ".pruning-" + digest
+        generation_status = pinned.parent.stat()
         distribution.publish_archive(self.new, self.archive)
         previous = self.archive.resolve(strict=True)
         distribution.publish_archive(third, self.archive)
         grace_end = marker.stat().st_mtime + distribution.GENERATION_GRACE + 1
-        remove = distribution.shutil.rmtree
+        unlink = os.unlink
 
-        def partial(path, *args, **kwargs):
-            if Path(path).parent.resolve() == store and Path(path).name.startswith(prefix):
-                (Path(path) / self.archive.name).unlink()
+        def partial(path, *, dir_fd=None):
+            if (path == self.checksum.name and dir_fd is not None
+                    and os.path.samestat(os.fstat(dir_fd), generation_status)):
+                try:
+                    unlink(self.archive.name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    pass
                 raise PermissionError("fixture removal failed after unlink")
-            remove(path, *args, **kwargs)
+            return unlink(path, dir_fd=dir_fd)
 
         warning = io.StringIO()
         with (
             patch.object(distribution.time, "time", return_value=grace_end),
-            patch.object(distribution.shutil, "rmtree", side_effect=partial),
+            patch.object(os, "unlink", partial),
             contextlib.redirect_stderr(warning),
         ):
             distribution.publish_archive(third, self.archive)
@@ -734,6 +739,119 @@ class ArchivePublication(unittest.TestCase):
         self.assertEqual(self.archive.resolve(strict=True), pinned)
         self.check_pair(self.archive, b"old archive")
         self.check_pair(store / "previous" / self.archive.name, b"third archive")
+
+    def test_prune_preserves_files_added_during_collection(self):
+        third = self.root / "third"
+        third.write_bytes(b"third archive")
+        rename, listdir = Path.rename, os.listdir
+        for timing in ("before-parking", "after-listing"):
+            with self.subTest(timing=timing):
+                folder = self.root.resolve() / timing
+                folder.mkdir()
+                archive = folder / self.archive.name
+                distribution.publish_archive(self.old, archive)
+                pinned = archive.resolve(strict=True)
+                generation = pinned.parent
+                store = generation.parent
+                prefix = ".pruning-" + generation.name + "-"
+                (generation / ".DS_Store").write_bytes(b"Finder metadata")
+                generation_status = generation.stat()
+                distribution.publish_archive(self.new, archive)
+                distribution.publish_archive(third, archive)
+                marker = distribution.retirement_marker(store, generation.name)
+                after_grace = marker.stat().st_mtime + distribution.GENERATION_GRACE + 1
+
+                def write_before_parking(path, destination, generation=generation, timing=timing):
+                    if timing == "before-parking" and path == generation:
+                        (path / "notes.txt").write_text("keep")
+                    return rename(path, destination)
+
+                def write_after_listing(path, store=store, prefix=prefix, timing=timing,
+                                        generation_status=generation_status):
+                    entries = listdir(path)
+                    if (timing == "after-listing" and isinstance(path, int)
+                            and os.path.samestat(os.fstat(path), generation_status)):
+                        (parked,) = store.glob(prefix + "*")
+                        (parked / "notes.txt").write_text("keep")
+                    return entries
+
+                warning = io.StringIO()
+                with (
+                    patch.object(distribution.time, "time", return_value=after_grace),
+                    patch.object(Path, "rename", write_before_parking),
+                    patch.object(os, "listdir", write_after_listing),
+                    contextlib.redirect_stderr(warning),
+                ):
+                    distribution.publish_archive(third, archive)
+                parked_dirs = list(store.glob(prefix + "*"))
+                self.assertEqual(len(parked_dirs), 1, "Expected the parked directory to retain notes.txt")
+                parked = parked_dirs[0]
+                self.assertFalse(generation.exists())
+                self.assertEqual((parked / "notes.txt").read_text(), "keep")
+                self.assertIn(str(parked), warning.getvalue())
+                if timing == "before-parking":
+                    self.check_pair(parked / archive.name, b"old archive")
+
+                warning = io.StringIO()
+                with contextlib.redirect_stderr(warning):
+                    distribution.publish_archive(third, archive)
+                self.assertEqual((parked / "notes.txt").read_text(), "keep")
+                self.assertIn(str(parked), warning.getvalue())
+                self.assertIn("notes.txt", warning.getvalue())
+                self.check_pair(archive, b"third archive")
+                self.check_pair(store / "previous" / archive.name, b"new archive")
+
+    def test_prune_preserves_nonregular_entries_in_parked_generations(self):
+        distribution.publish_archive(self.old, self.archive)
+        store = self.archive.resolve(strict=True).parent.parent
+        legacy = store / (".pruning-" + "a" * 64)
+        parked = store / (".pruning-" + "b" * 64 + "-" + "c" * 32)
+        legacy.mkdir()
+        parked.mkdir()
+        archive_alias = legacy / self.archive.name
+        archive_alias.symlink_to(self.old)
+        checksum_directory = parked / self.checksum.name
+        checksum_directory.mkdir()
+        (checksum_directory / "notes.txt").write_text("keep")
+        (parked / self.archive.name).write_bytes(b"partial generation")
+
+        warning = io.StringIO()
+        with contextlib.redirect_stderr(warning):
+            distribution.publish_archive(self.new, self.archive)
+        self.assertEqual(archive_alias.resolve(strict=True), self.old.resolve())
+        self.assertEqual((checksum_directory / "notes.txt").read_text(), "keep")
+        self.assertEqual((parked / self.archive.name).read_bytes(), b"partial generation")
+        self.assertIn(legacy.name, warning.getvalue())
+        self.assertIn(parked.name, warning.getvalue())
+        self.check_pair(self.archive, b"new archive")
+
+    def test_prune_does_not_follow_replacement_symlink(self):
+        root = self.root.resolve()
+        archive = root / self.archive.name
+        distribution.publish_archive(self.old, archive)
+        store = archive.resolve(strict=True).parent.parent
+        parked = store / (".pruning-" + "a" * 64)
+        parked.mkdir()
+        moved = root / "moved"
+        outside = root / "outside"
+        outside.mkdir()
+        unrelated = outside / archive.name
+        unrelated.write_text("keep")
+        open_path = os.open
+
+        def replace_before_open(path, *args, **kwargs):
+            if path == parked:
+                parked.rename(moved)
+                parked.symlink_to(outside, target_is_directory=True)
+            return open_path(path, *args, **kwargs)
+
+        warning = io.StringIO()
+        with patch.object(os, "open", replace_before_open), contextlib.redirect_stderr(warning):
+            distribution.publish_archive(self.new, archive)
+        self.assertTrue(parked.is_symlink())
+        self.assertEqual(unrelated.read_text(), "keep")
+        self.assertIn(str(parked), warning.getvalue())
+        self.check_pair(archive, b"new archive")
 
     def test_legacy_prune_slot_cannot_block_an_expired_generation(self):
         third = self.root / "third"
@@ -840,31 +958,36 @@ class ArchivePublication(unittest.TestCase):
                     self.assertRaisesRegex(FileExistsError, "Archive generation member appeared") as error,
                 ):
                     distribution.publish_archive(self.old, archive)
-                self.assertEqual(error.exception.filename, missing)
+                self.assertEqual(error.exception.filename, str(missing))
                 self.assertEqual(tuple(os.readlink(store / name) for name in ("current", "previous")),
                                  pointers)
                 self.check_pair(archive, b"new archive")
                 self.assertEqual(missing.read_bytes(), b"concurrent member")
                 self.assertEqual(survivor.stat().st_ino, survivor_inode)
 
-    def test_repair_reports_unsupported_hard_links(self):
-        distribution.publish_archive(self.old, self.archive)
-        pinned = self.archive.resolve(strict=True)
+    def test_repair_reports_hard_link_errors_with_destination(self):
+        archive = self.root.resolve() / self.archive.name
+        distribution.publish_archive(self.old, archive)
+        pinned = archive.resolve(strict=True)
         checksum = pinned.with_name(self.checksum.name)
         checksum_inode = checksum.stat().st_ino
-        distribution.publish_archive(self.new, self.archive)
+        distribution.publish_archive(self.new, archive)
         pinned.unlink()
-        unsupported = OSError(errno.ENOTSUP, "fixture hard links unsupported")
-        with (
-            patch.object(os, "link", side_effect=unsupported),
-            self.assertRaisesRegex(OSError, "Archive generation repair requires hard links") as error,
-        ):
-            distribution.publish_archive(self.old, self.archive)
-        self.assertEqual(error.exception.errno, errno.ENOTSUP)
-        self.assertEqual(Path(error.exception.filename).resolve(), pinned)
-        self.check_pair(self.archive, b"new archive")
-        self.assertFalse(pinned.exists())
-        self.assertEqual(checksum.stat().st_ino, checksum_inode)
+        for code in (errno.ENOTSUP, errno.EPERM, errno.ENOSYS, errno.EIO):
+            with self.subTest(code=code):
+                original = OSError(code, os.strerror(code))
+                with (
+                    patch.object(os, "link", side_effect=original),
+                    self.assertRaisesRegex(OSError, "Could not install archive generation member by hard link") as error,
+                ):
+                    distribution.publish_archive(self.old, archive)
+                self.assertEqual(error.exception.errno, code)
+                self.assertEqual(error.exception.filename, str(pinned))
+                self.assertIn(os.strerror(code), str(error.exception))
+                self.assertIs(error.exception.__cause__, original)
+                self.check_pair(archive, b"new archive")
+                self.assertFalse(pinned.exists())
+                self.assertEqual(checksum.stat().st_ino, checksum_inode)
 
     def test_republication_accepts_finder_metadata_only_on_a_verified_pair(self):
         for kind in ("complete", "partial", "bad-checksum", "symlink", "directory", "appledouble"):
@@ -882,6 +1005,7 @@ class ArchivePublication(unittest.TestCase):
                 elif kind == "directory":
                     metadata.mkdir()
                 elif kind == "appledouble":
+                    metadata.write_bytes(b"finder metadata")
                     metadata.with_name("._.DS_Store").write_bytes(b"AppleDouble file")
                 else:
                     metadata.write_bytes(b"finder metadata")
@@ -919,6 +1043,44 @@ class ArchivePublication(unittest.TestCase):
         self.assertFalse(metadata.exists())
         self.assertEqual(archive.resolve(strict=True), pinned)
         self.check_pair(archive, b"old archive")
+
+    def test_republication_reports_generation_moved_during_inspection(self):
+        root = self.root.resolve()
+        archive = root / self.archive.name
+        third = root / "third"
+        third.write_bytes(b"third archive")
+        distribution.publish_archive(self.old, archive)
+        pinned = archive.resolve(strict=True)
+        generation = pinned.parent
+        store = generation.parent
+        metadata = generation / ".DS_Store"
+        metadata.write_bytes(b"finder metadata")
+        distribution.publish_archive(self.new, archive)
+        distribution.publish_archive(third, archive)
+        moved = root / "moved"
+        lstat = Path.lstat
+
+        def move_generation(path):
+            if path == metadata:
+                generation.rename(moved)
+            return lstat(path)
+
+        with (
+            patch.object(Path, "lstat", move_generation),
+            self.assertRaisesRegex(FileNotFoundError, "Archive generation changed during inspection.*Retry publication")
+            as error,
+        ):
+            distribution.publish_archive(self.old, archive)
+        self.assertEqual(error.exception.filename, str(generation))
+        self.assertEqual(error.exception.errno, errno.ENOENT)
+        self.check_pair(archive, b"third archive")
+        self.check_pair(store / "previous" / archive.name, b"new archive")
+        self.check_pair(moved / pinned.name, b"old archive")
+
+        distribution.publish_archive(self.old, archive)
+        self.assertEqual(archive.resolve(strict=True), pinned)
+        self.check_pair(archive, b"old archive")
+        self.check_pair(moved / pinned.name, b"old archive")
 
     def test_pruning_accepts_only_regular_finder_metadata(self):
         third = self.root / "third"
