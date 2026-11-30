@@ -2,6 +2,7 @@
 
 import contextlib
 import csv
+import errno
 import importlib.util
 import io
 import json
@@ -348,6 +349,64 @@ class ArchivePublication(unittest.TestCase):
         self.assertEqual(archive.read_bytes(), content)
         self.assertEqual(archive.with_name(archive.name + ".sha256").read_text(),
                          file_hash(archive) + "  " + self.archive.name + "\n")
+
+    def test_sync_path_requests_full_flush_for_files_and_directories(self):
+        command = object()
+        for path in (self.old, self.root):
+            with (
+                self.subTest(path=path),
+                patch.object(distribution.fcntl, "F_FULLFSYNC", command, create=True),
+                patch.object(distribution.fcntl, "fcntl") as full_sync,
+                patch.object(distribution.os, "fsync") as sync,
+            ):
+                distribution.sync_path(path)
+                descriptor = full_sync.call_args.args[0]
+                full_sync.assert_called_once_with(descriptor, command)
+                sync.assert_not_called()
+                with self.assertRaises(OSError) as error:
+                    os.fstat(descriptor)
+                self.assertEqual(error.exception.errno, errno.EBADF)
+
+    def test_sync_path_falls_back_when_full_flush_is_unavailable(self):
+        with (
+            patch.object(distribution, "fcntl", object()),
+            patch.object(distribution.os, "fsync") as sync,
+        ):
+            distribution.sync_path(self.root)
+            sync.assert_called_once()
+
+        unsupported = {errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOTTY, errno.ENOSYS}
+        for code in sorted(unsupported):
+            with (
+                self.subTest(code=code),
+                patch.object(distribution.fcntl, "F_FULLFSYNC", object(), create=True),
+                patch.object(distribution.fcntl, "fcntl", side_effect=OSError(code, "unsupported")) as full_sync,
+                patch.object(distribution.os, "fsync") as sync,
+            ):
+                distribution.sync_path(self.root)
+                sync.assert_called_once_with(full_sync.call_args.args[0])
+
+    def test_sync_path_propagates_full_flush_and_fallback_errors(self):
+        io_error = OSError(errno.EIO, "fixture I/O error")
+        unsupported = OSError(errno.ENOTSUP, "fixture full flush unsupported")
+        for full_error, fallback_error in ((io_error, None), (unsupported, io_error)):
+            with (
+                self.subTest(fallback=fallback_error is not None),
+                patch.object(distribution.fcntl, "F_FULLFSYNC", object(), create=True),
+                patch.object(distribution.fcntl, "fcntl", side_effect=full_error) as full_sync,
+                patch.object(distribution.os, "fsync", side_effect=fallback_error) as sync,
+            ):
+                with self.assertRaises(OSError) as error:
+                    distribution.sync_path(self.old)
+                self.assertIs(error.exception, io_error)
+                descriptor = full_sync.call_args.args[0]
+                if fallback_error is None:
+                    sync.assert_not_called()
+                else:
+                    sync.assert_called_once_with(descriptor)
+                with self.assertRaises(OSError) as closed:
+                    os.fstat(descriptor)
+                self.assertEqual(closed.exception.errno, errno.EBADF)
 
     def test_retention_keeps_current_and_previous_and_expires_reader_grace(self):
         third = self.root / "third"
@@ -744,13 +803,67 @@ class ArchivePublication(unittest.TestCase):
                     checksum.unlink()
                 survivors = {path: path.stat().st_ino for path in pinned.parent.iterdir()}
 
-                distribution.publish_archive(self.old, archive)
+                unsupported = OSError(errno.ENOTSUP, "fixture hard links unsupported")
+                with patch.object(distribution.os, "link", side_effect=unsupported) as link:
+                    distribution.publish_archive(self.old, archive)
+                link.assert_not_called()
 
                 self.assertEqual(archive.resolve(strict=True), pinned)
                 self.check_pair(archive, b"old archive")
                 self.check_pair(store / "previous" / archive.name, b"third archive")
                 for path, inode in survivors.items():
                     self.assertEqual(path.stat().st_ino, inode)
+
+    def test_repair_rejects_a_member_created_during_staging(self):
+        distribution.publish_archive(self.old, self.archive)
+        pinned = self.archive.resolve(strict=True)
+        checksum = pinned.with_name(self.checksum.name)
+        checksum_inode = checksum.stat().st_ino
+        distribution.publish_archive(self.new, self.archive)
+        pinned.unlink()
+        sync_path = distribution.sync_path
+
+        def add_member_after_stage_sync(path):
+            sync_path(path)
+            if path.name == pinned.name and path.parent.name.startswith("generation-"):
+                pinned.write_bytes(b"concurrent member")
+
+        with patch.object(distribution, "sync_path", side_effect=add_member_after_stage_sync):
+            with self.assertRaisesRegex(FileExistsError, "Archive generation member appeared"):
+                distribution.publish_archive(self.old, self.archive)
+        self.check_pair(self.archive, b"new archive")
+        self.assertEqual(pinned.read_bytes(), b"concurrent member")
+        self.assertEqual(checksum.stat().st_ino, checksum_inode)
+
+    def test_republication_accepts_finder_metadata_only_on_a_verified_pair(self):
+        for kind in ("complete", "partial", "bad-checksum", "symlink"):
+            with self.subTest(kind=kind):
+                folder = self.root / kind
+                folder.mkdir()
+                archive = folder / self.archive.name
+                distribution.publish_archive(self.old, archive)
+                pinned = archive.resolve(strict=True)
+                metadata = pinned.parent / ".DS_Store"
+                checksum = pinned.with_name(self.checksum.name)
+                distribution.publish_archive(self.new, archive)
+                if kind == "symlink":
+                    metadata.symlink_to(self.old)
+                else:
+                    metadata.write_bytes(b"finder metadata")
+                if kind == "partial":
+                    pinned.unlink()
+                elif kind == "bad-checksum":
+                    checksum.write_text("0" * 64 + "  " + pinned.name + "\n")
+
+                if kind == "complete":
+                    distribution.publish_archive(self.old, archive)
+                    self.assertEqual(archive.resolve(strict=True), pinned)
+                    self.check_pair(archive, b"old archive")
+                    self.assertEqual(metadata.read_bytes(), b"finder metadata")
+                else:
+                    with self.assertRaisesRegex(ValueError, "Invalid stored archive generation"):
+                        distribution.publish_archive(self.old, archive)
+                    self.check_pair(archive, b"new archive")
 
     def test_republication_rejects_invalid_surviving_generation_members(self):
         for kind in ("archive", "checksum", "extra", "symlink", "generation-symlink"):
@@ -813,6 +926,47 @@ class ArchivePublication(unittest.TestCase):
 
         distribution.publish_archive(self.old, self.archive)
         self.check_pair(self.archive, b"old archive")
+
+    def test_install_retry_syncs_store_before_switching_equal_pointers(self):
+        third = self.root / "third"
+        third.write_bytes(b"third archive")
+        distribution.publish_archive(self.old, self.archive)
+        pinned = self.archive.resolve(strict=True)
+        store = pinned.parent.parent
+        replace_link = distribution.replace_link
+
+        def interrupt_current(scratch, destination, target):
+            if destination.name == "current":
+                raise OSError("fixture interrupted before pointer switch")
+            replace_link(scratch, destination, target)
+
+        with patch.object(distribution, "replace_link", side_effect=interrupt_current):
+            with self.assertRaisesRegex(OSError, "fixture interrupted before pointer switch"):
+                distribution.publish_archive(self.new, self.archive)
+        self.assertEqual(os.readlink(store / "current"), pinned.parent.name)
+        self.assertEqual(os.readlink(store / "previous"), pinned.parent.name)
+
+        incoming = store / file_hash(third) / self.archive.name
+        sync_path = distribution.sync_path
+
+        def fail_store_sync(path):
+            if path.resolve() == store:
+                raise OSError("fixture store sync failed")
+            sync_path(path)
+
+        with patch.object(distribution, "sync_path", side_effect=fail_store_sync):
+            for _ in range(2):
+                with self.assertRaisesRegex(OSError, "fixture store sync failed"):
+                    distribution.publish_archive(third, self.archive)
+                self.check_pair(incoming, b"third archive")
+                self.assertEqual(os.readlink(store / "current"), pinned.parent.name)
+                self.assertEqual(os.readlink(store / "previous"), pinned.parent.name)
+                self.check_pair(self.archive, b"old archive")
+
+        distribution.publish_archive(third, self.archive)
+        self.assertEqual(self.archive.resolve(strict=True), incoming)
+        self.assertEqual(os.readlink(store / "previous"), pinned.parent.name)
+        self.check_pair(self.archive, b"third archive")
 
     def test_legacy_mismatch_is_preserved(self):
         self.archive.write_bytes(b"legacy")
