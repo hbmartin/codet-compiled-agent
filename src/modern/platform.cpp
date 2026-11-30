@@ -1230,13 +1230,14 @@ void NativeFileSystem::atomic_write(const fs::path &p, const std::string &text, 
 void NativeFileSystem::atomic_stream(const fs::path &p,
                                      const std::function<void(const Writer &)> &produce,
                                      bool private_file) {
-  if (!fs::exists(p.parent_path()))
-    throw Error("Parent directory does not exist: " + p.parent_path().string());
+  const auto parent = p.parent_path();
+  if (!fs::exists(parent))
+    throw Error("Parent directory does not exist: " + parent.string());
   struct stat old {};
   const bool exists = ::lstat(p.c_str(), &old) == 0;
   if (exists && !S_ISREG(old.st_mode))
     throw Error("Refusing to replace non-regular file: " + p.string());
-  std::string pattern = (p.parent_path() / ".codet-write-XXXXXX").string();
+  std::string pattern = (parent / ".codet-write-XXXXXX").string();
   std::vector<char> name(pattern.begin(), pattern.end());
   name.push_back(0);
   Fd fd(::mkstemp(name.data()));
@@ -1277,7 +1278,7 @@ void NativeFileSystem::atomic_stream(const fs::path &p,
       throw Error("File changed during atomic write");
     if (::rename(name.data(), p.c_str()) != 0)
       throw Error(system_error("Replace atomic file"));
-    Fd dir(::open(p.parent_path().c_str(), O_RDONLY));
+    Fd dir(::open(parent.c_str(), O_RDONLY));
     if (dir.n >= 0)
       (void)::fsync(dir.n);
   } catch (...) {
