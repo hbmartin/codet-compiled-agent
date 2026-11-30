@@ -606,6 +606,33 @@ class ArchivePublication(unittest.TestCase):
         self.check_pair(previous, b"old archive")
         self.check_pair(self.archive, b"new archive")
 
+    def test_marker_directories_are_reported_without_blocking_selection(self):
+        third = self.root / "third"
+        third.write_bytes(b"third archive")
+        distribution.publish_archive(self.old, self.archive)
+        previous = self.archive.resolve(strict=True)
+        distribution.publish_archive(self.new, self.archive)
+        current = self.archive.resolve(strict=True)
+        store = current.parent.parent
+        markers = [
+            distribution.retirement_marker(store, digest)
+            for digest in (previous.parent.name, current.parent.name, file_hash(third))
+        ]
+        for marker in markers:
+            marker.mkdir()
+            (marker / "keep").write_text("sentinel")
+
+        warning = io.StringIO()
+        with contextlib.redirect_stderr(warning):
+            distribution.publish_archive(third, self.archive)
+
+        self.check_pair(previous, b"old archive")
+        self.check_pair(current, b"new archive")
+        self.check_pair(self.archive, b"third archive")
+        for marker in markers:
+            self.assertIn(f"{marker.name}: is a directory", warning.getvalue())
+            self.assertEqual((marker / "keep").read_text(), "sentinel")
+
     def test_partial_prune_is_retried_without_blocking_reselection(self):
         third = self.root / "third"
         third.write_bytes(b"third archive")
@@ -613,7 +640,7 @@ class ArchivePublication(unittest.TestCase):
         pinned = self.archive.resolve(strict=True)
         store, digest = pinned.parent.parent, pinned.parent.name
         marker = distribution.retirement_marker(store, digest)
-        pending = store / (".pruning-" + digest)
+        prefix = ".pruning-" + digest
         distribution.publish_archive(self.new, self.archive)
         previous = self.archive.resolve(strict=True)
         distribution.publish_archive(third, self.archive)
@@ -621,7 +648,7 @@ class ArchivePublication(unittest.TestCase):
         remove = distribution.shutil.rmtree
 
         def partial(path, *args, **kwargs):
-            if Path(path).resolve() in (pending, pinned.parent):
+            if Path(path).parent.resolve() == store and Path(path).name.startswith(prefix):
                 (Path(path) / self.archive.name).unlink()
                 raise PermissionError("fixture removal failed after unlink")
             remove(path, *args, **kwargs)
@@ -636,6 +663,7 @@ class ArchivePublication(unittest.TestCase):
         self.assertIn("fixture removal failed after unlink", warning.getvalue())
         self.assertFalse(pinned.parent.exists())
         self.assertFalse(marker.exists())
+        (pending,) = store.glob(prefix + "*")
         self.assertFalse((pending / self.archive.name).exists())
         self.assertTrue((pending / self.checksum.name).is_file())
         self.check_pair(previous, b"new archive")
@@ -647,6 +675,144 @@ class ArchivePublication(unittest.TestCase):
         self.assertEqual(self.archive.resolve(strict=True), pinned)
         self.check_pair(self.archive, b"old archive")
         self.check_pair(store / "previous" / self.archive.name, b"third archive")
+
+    def test_legacy_prune_slot_cannot_block_an_expired_generation(self):
+        third = self.root / "third"
+        third.write_bytes(b"third archive")
+        for kind in ("file", "symlink", "directory"):
+            with self.subTest(kind=kind):
+                folder = self.root / kind
+                folder.mkdir()
+                archive = folder / self.archive.name
+                distribution.publish_archive(self.old, archive)
+                pinned = archive.resolve(strict=True)
+                store = pinned.parent.parent
+                distribution.publish_archive(self.new, archive)
+                previous = archive.resolve(strict=True)
+                distribution.publish_archive(third, archive)
+                marker = distribution.retirement_marker(store, pinned.parent.name)
+                prune_slot = store / (".pruning-" + pinned.parent.name)
+                if kind == "file":
+                    prune_slot.write_text("keep")
+                elif kind == "symlink":
+                    prune_slot.symlink_to(previous)
+                else:
+                    prune_slot.mkdir()
+                    (prune_slot / self.checksum.name).write_text("legacy partial deletion")
+                def prune_slot_last(path, store=store, slot_name=prune_slot.name, iterdir=Path.iterdir):
+                    entries = iterdir(path)
+                    if path.resolve() == store:
+                        return iter(sorted(entries, key=lambda item: item.name == slot_name))
+                    return entries
+
+                after_grace = marker.stat().st_mtime + distribution.GENERATION_GRACE + 1
+                with (
+                    patch.object(distribution.time, "time", return_value=after_grace),
+                    patch.object(Path, "iterdir", prune_slot_last),
+                ):
+                    distribution.publish_archive(third, archive)
+                self.assertFalse(pinned.parent.exists())
+                self.assertFalse(marker.exists())
+                self.check_pair(previous, b"new archive")
+                self.check_pair(archive, b"third archive")
+                if kind == "file":
+                    self.assertEqual(prune_slot.read_text(), "keep")
+                elif kind == "symlink":
+                    self.assertTrue(prune_slot.is_symlink())
+                    self.assertEqual(prune_slot.resolve(strict=True), previous)
+                else:
+                    self.assertFalse(prune_slot.exists())
+
+    def test_republication_repairs_legacy_partial_generations(self):
+        third = self.root / "third"
+        third.write_bytes(b"third archive")
+        for missing in ("archive", "checksum", "both"):
+            with self.subTest(missing=missing):
+                folder = self.root / missing
+                folder.mkdir()
+                archive = folder / self.archive.name
+                distribution.publish_archive(self.old, archive)
+                pinned = archive.resolve(strict=True)
+                checksum = pinned.with_name(self.checksum.name)
+                store = pinned.parent.parent
+                distribution.publish_archive(self.new, archive)
+                distribution.publish_archive(third, archive)
+                distribution.retirement_marker(store, pinned.parent.name).unlink()
+                if missing != "checksum":
+                    pinned.unlink()
+                if missing != "archive":
+                    checksum.unlink()
+                survivors = {path: path.stat().st_ino for path in pinned.parent.iterdir()}
+
+                distribution.publish_archive(self.old, archive)
+
+                self.assertEqual(archive.resolve(strict=True), pinned)
+                self.check_pair(archive, b"old archive")
+                self.check_pair(store / "previous" / archive.name, b"third archive")
+                for path, inode in survivors.items():
+                    self.assertEqual(path.stat().st_ino, inode)
+
+    def test_republication_rejects_invalid_surviving_generation_members(self):
+        for kind in ("archive", "checksum", "extra", "symlink", "generation-symlink"):
+            with self.subTest(kind=kind):
+                folder = self.root / kind
+                folder.mkdir()
+                archive = folder / self.archive.name
+                distribution.publish_archive(self.old, archive)
+                pinned = archive.resolve(strict=True)
+                checksum = pinned.with_name(self.checksum.name)
+                distribution.publish_archive(self.new, archive)
+                if kind == "archive":
+                    checksum.unlink()
+                    pinned.write_bytes(b"wrong archive")
+                elif kind == "checksum":
+                    pinned.unlink()
+                    checksum.write_text("wrong checksum")
+                elif kind == "extra":
+                    pinned.unlink()
+                    (pinned.parent / "stray").write_text("keep")
+                elif kind == "symlink":
+                    checksum.unlink()
+                    pinned.unlink()
+                    pinned.symlink_to(self.old)
+                else:
+                    outside = folder / "outside"
+                    pinned.parent.rename(outside)
+                    pinned.parent.symlink_to(outside, target_is_directory=True)
+
+                with self.assertRaisesRegex(ValueError, "Invalid stored archive generation"):
+                    distribution.publish_archive(self.old, archive)
+
+                self.check_pair(archive, b"new archive")
+                if kind in ("extra", "checksum"):
+                    self.assertFalse(pinned.exists())
+                if kind in ("archive", "symlink"):
+                    self.assertFalse(checksum.exists())
+
+    def test_republication_retry_syncs_repaired_generation_before_switching(self):
+        third = self.root / "third"
+        third.write_bytes(b"third archive")
+        distribution.publish_archive(self.old, self.archive)
+        pinned = self.archive.resolve(strict=True)
+        distribution.publish_archive(self.new, self.archive)
+        distribution.publish_archive(third, self.archive)
+        pinned.unlink()
+        sync_path = distribution.sync_path
+
+        def fail_repaired_directory(path):
+            if path.resolve() == pinned.parent:
+                raise OSError("fixture repaired generation sync failed")
+            sync_path(path)
+
+        with patch.object(distribution, "sync_path", side_effect=fail_repaired_directory):
+            for _ in range(2):
+                with self.assertRaisesRegex(OSError, "fixture repaired generation sync failed"):
+                    distribution.publish_archive(self.old, self.archive)
+                self.check_pair(pinned, b"old archive")
+                self.check_pair(self.archive, b"third archive")
+
+        distribution.publish_archive(self.old, self.archive)
+        self.check_pair(self.archive, b"old archive")
 
     def test_legacy_mismatch_is_preserved(self):
         self.archive.write_bytes(b"legacy")
