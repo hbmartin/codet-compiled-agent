@@ -4,6 +4,8 @@ Run these checks on the G4 with 512 MB RAM. The build host never executes the PP
 
 On the packaging host, the public archive and checksum names follow a per-variant `current` link. To verify or copy a pair while another build is publishing, resolve the archive once with `Path(archive).resolve(strict=True)` in Python. Read that path and its adjacent `.sha256` file from the same generation directory. Publishers keep the current and previous generations, then give readers at least seven more days after a generation leaves that pair. Later publications reclaim expired generations and abandoned staging directories. Copy both files to a separate directory for longer retention.
 
+Use the same packager version for writers that share a store. On takeover, the updated packager clears stale retirement markers for the protected pair and starts fresh grace when it observes a newer directory timestamp from an older writer. Older writers apply their own retention rules while they are publishing.
+
 Choose the instructions matching your archive:
 
 - **Portable:** extract `codet-tiger-ppc-portable.tar.gz` and enter `codet-tiger`.

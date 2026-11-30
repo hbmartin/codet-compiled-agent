@@ -243,11 +243,26 @@ def retirement_marker(store, digest):
     return store / (".retired-" + digest)
 
 
+def is_retirement_marker(status):
+    return stat.S_ISREG(status.st_mode) and status.st_size == 0
+
+
 def clear_retirement(marker):
     try:
+        if not is_retirement_marker(marker.lstat()):
+            return
         marker.unlink()
     except FileNotFoundError:
         return
+    sync_path(marker.parent)
+
+
+def stamp_retirement(scratch, marker, stamp_ns):
+    pending = scratch / "retired"
+    pending.write_bytes(b"")
+    os.utime(pending, ns=(stamp_ns, stamp_ns))
+    sync_path(pending)
+    os.replace(pending, marker)
     sync_path(marker.parent)
 
 
@@ -268,18 +283,29 @@ def prune_archive_store(store, scratch, name, current, previous):
     # Equal pointers mean a prior process stopped between the two updates.
     # Keep every generation until a later switch establishes a distinct pair.
     prune_generations = previous is not None and previous != current
-    now = time.time()
+    now = int(time.time() * 1_000_000_000)
+    grace = GENERATION_GRACE * 1_000_000_000
     removed = False
     try:
         for path in store.iterdir():
             try:
                 if path == scratch:
                     continue
-                status = path.lstat()
+                try:
+                    status = path.lstat()
+                except FileNotFoundError:
+                    # Pruning a generation can remove a marker already listed here.
+                    continue
                 if not stat.S_ISDIR(status.st_mode):
+                    match = re.fullmatch(r"\.retired-([0-9a-f]{64})", path.name)
+                    if match and is_retirement_marker(status):
+                        try:
+                            (store / match[1]).lstat()
+                        except FileNotFoundError:
+                            clear_retirement(path)
                     continue
                 if path.name.startswith(".stage-"):
-                    if now - status.st_mtime < GENERATION_GRACE:
+                    if now - status.st_mtime_ns < grace:
                         continue
                 else:
                     if (not prune_generations or path.name in (current, previous)
@@ -289,21 +315,15 @@ def prune_archive_store(store, scratch, name, current, previous):
                     try:
                         retired = marker.lstat()
                     except FileNotFoundError:
-                        if not archive_generation(path, name):
-                            continue
-                        # A missing stamp also covers a crash after the selection
-                        # switch and older stores that tracked age on the directory.
-                        pending = scratch / "retired"
-                        pending.write_bytes(b"")
-                        os.utime(pending, (now, now))
-                        sync_path(pending)
-                        os.replace(pending, marker)
-                        sync_path(store)
-                        continue
-                    if not stat.S_ISREG(retired.st_mode) or retired.st_size:
+                        retired = None
+                    if retired is not None and not is_retirement_marker(retired):
                         raise ValueError("Invalid archive retirement marker: " + str(marker))
-                    if (now - retired.st_mtime < GENERATION_GRACE
-                            or not archive_generation(path, name)):
+                    # Older publishers timestamp the directory when it leaves the pair.
+                    if retired is None or status.st_mtime_ns > retired.st_mtime_ns:
+                        if archive_generation(path, name):
+                            stamp_retirement(scratch, marker, max(now, status.st_mtime_ns))
+                        continue
+                    if now - retired.st_mtime_ns < grace or not archive_generation(path, name):
                         continue
                     clear_retirement(marker)
                 shutil.rmtree(path)
@@ -336,6 +356,7 @@ def publish_archive(staged, final):
                 if path.is_symlink() and os.readlink(path) != target:
                     raise ValueError("Unexpected archive publication link: " + str(path))
             old = selected_generation(store, current)
+            adopting = False
             # A crash during adoption can leave one alias and one flat file. Both
             # must still describe the same old generation before conversion resumes.
             flat = [path for path in public if path.exists() and not path.is_symlink()]
@@ -348,11 +369,17 @@ def publish_archive(staged, final):
                 if current.is_symlink() and os.readlink(current) != old:
                     raise ValueError("Legacy archive conflicts with current generation")
                 store_generation(final, store, scratch, final.name)
-                if not current.is_symlink():
-                    clear_retirement(retirement_marker(store, old))
-                    replace_link(scratch, current, old)
+                adopting = not current.is_symlink()
             new = store_generation(staged, store, scratch, final.name)
-            clear_retirement(retirement_marker(store, new))
+            prior = os.readlink(previous) if previous.is_symlink() else ""
+            if not re.fullmatch(r"[0-9a-f]{64}", prior):
+                prior = None
+            # A previous publisher may have selected a digest without clearing its stamp.
+            for digest in dict.fromkeys((old, prior, new)):
+                if digest is not None:
+                    clear_retirement(retirement_marker(store, digest))
+            if adopting:
+                replace_link(scratch, current, old)
             for path in public:
                 if not path.is_symlink():
                     replace_link(scratch, path, store.name + "/current/" + path.name)

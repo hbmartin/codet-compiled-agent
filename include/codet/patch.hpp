@@ -4,16 +4,19 @@ namespace codet {
 struct IncompletePatchRollback : Error {
   std::exception_ptr cause;
   std::exception_ptr fatal_failure;
-  std::shared_ptr<const std::string> fallback_report;
   IncompletePatchRollback(std::string message, int code, std::exception_ptr primary,
                           std::exception_ptr failure,
                           std::shared_ptr<const std::string> fallback = {})
       : Error(std::move(message), code), cause(std::move(primary)),
-        fatal_failure(std::move(failure)), fallback_report(std::move(fallback)) {}
+        fatal_failure(std::move(failure)), fallback_report_(std::move(fallback)) {}
   const char *what() const noexcept override {
-    return fallback_report ? fallback_report->c_str() : Error::what();
+    return fallback_report_ ? fallback_report_->c_str() : Error::what();
   }
+
+private:
+  std::shared_ptr<const std::string> fallback_report_;
 };
+// Accumulate only failures that should propagate after journaling. Preserve the first on ties.
 std::exception_ptr stronger_patch_failure(const std::exception_ptr &first,
                                           const std::exception_ptr &second) noexcept;
 // An empty source denotes a create; an empty destination denotes a delete.

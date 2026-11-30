@@ -178,13 +178,14 @@ FailurePriority patch_failure_priority(const std::exception_ptr &failure) noexce
   }
 }
 
-std::string describe_failure(const std::exception_ptr &failure) {
+template <class Describe>
+void describe_failure(const std::exception_ptr &failure, Describe describe) {
   try {
     std::rethrow_exception(failure);
   } catch (const std::exception &error) {
-    return error.what();
+    describe(error.what());
   } catch (...) {
-    return "Unknown patch failure";
+    describe("Unknown patch failure");
   }
 }
 
@@ -206,9 +207,15 @@ int patch_failure_code(const std::exception_ptr &primary,
 
 struct RecoveryEntry {
   std::string location, before_image;
-  const char *operation = "";
+  std::string_view operation;
   std::exception_ptr failure;
 };
+
+constexpr std::string_view restore_link = "Could not link captured file at ";
+constexpr std::string_view restore_verify = "Could not verify restored link at ";
+constexpr std::string_view restore_sync = "Could not sync directory after restoring link at ";
+constexpr size_t max_restore_label =
+    std::max({restore_link.size(), restore_verify.size(), restore_sync.size()});
 
 class Stage {
   fs::path directory_;
@@ -239,14 +246,14 @@ public:
   }
   void restore_retired(const fs::path &path, const PatchFileOps &ops,
                        const std::exception_ptr &primary, FileVersion *known = nullptr) {
-    const char *context = "Could not link captured file at ";
+    auto context = restore_link;
     try {
       ops.link_exclusive(retired, path);
       if (known) {
-        context = "Could not verify restored link at ";
+        context = restore_verify;
         known->record_namespace_change(path, Cancellation{});
       }
-      context = "Could not sync directory after restoring link at ";
+      context = restore_sync;
       ops.sync_directory(path.parent_path());
     } catch (...) {
       keep();
@@ -945,7 +952,9 @@ void publish_native_patch(const std::vector<PatchChange> &changes, const Cancell
   prepared.reserve(changes.size());
   constexpr std::string_view fallback_heading =
       "Patch rollback needs attention (detailed report unavailable):";
-  size_t fallback_size = fallback_heading.size();
+  constexpr std::string_view primary_label = "\nOriginal failure: ";
+  constexpr size_t primary_limit = 256;
+  size_t fallback_size = fallback_heading.size() + primary_label.size() + primary_limit;
   for (const auto &change : changes) {
     cancel.check();
     prepared.emplace_back(change, ops);
@@ -953,7 +962,8 @@ void publish_native_patch(const std::vector<PatchChange> &changes, const Cancell
     prepared.back().prepare_recovery();
     for (const auto *entry : prepared.back().recovery_entries())
       if (entry)
-        fallback_size += 1 + entry->location.size() + entry->before_image.size();
+        fallback_size +=
+            1 + max_restore_label + entry->location.size() + entry->before_image.size();
   }
   auto fallback = std::make_shared<std::string>(fallback_heading);
   fallback->resize(fallback_size);
@@ -987,13 +997,18 @@ void publish_native_patch(const std::vector<PatchChange> &changes, const Cancell
       std::rethrow_exception(primary);
     std::optional<IncompletePatchRollback> detailed;
     try {
-      auto message = describe_failure(primary) + "\nPatch rollback needs attention:";
+      std::string message;
+      const auto append_reason = [&](const char *reason) { message += reason; };
+      describe_failure(primary, append_reason);
+      message += "\nPatch rollback needs attention:";
       for (auto it = prepared.rbegin(); it != prepared.rend(); ++it)
         for (const auto *entry : it->recovery_entries())
           if (entry && entry->failure) {
             message += '\n';
             message += entry->operation;
-            message += entry->location + ": " + describe_failure(entry->failure);
+            message += entry->location;
+            message += ": ";
+            describe_failure(entry->failure, append_reason);
             message += entry->before_image;
           }
       detailed.emplace(std::move(message), patch_failure_code(primary, deferred), primary,
@@ -1001,10 +1016,18 @@ void publish_native_patch(const std::vector<PatchChange> &changes, const Cancell
     } catch (...) {
       // These strings and the exception were allocated before any public name changed.
       auto *out = fallback->data() + fallback_heading.size();
+      out = std::copy(primary_label.begin(), primary_label.end(), out);
+      describe_failure(primary, [&](const char *reason) {
+        for (size_t i = 0; i < primary_limit && reason[i]; ++i) {
+          const auto byte = static_cast<unsigned char>(reason[i]);
+          *out++ = byte >= 0x20 && byte <= 0x7e ? reason[i] : '?';
+        }
+      });
       for (auto it = prepared.rbegin(); it != prepared.rend(); ++it)
         for (const auto *entry : it->recovery_entries())
           if (entry && entry->failure) {
             *out++ = '\n';
+            out = std::copy(entry->operation.begin(), entry->operation.end(), out);
             out = std::copy(entry->location.begin(), entry->location.end(), out);
             out = std::copy(entry->before_image.begin(), entry->before_image.end(), out);
           }

@@ -87,7 +87,35 @@ struct Options {
   std::vector<fs::path> roots, images;
   std::vector<std::string> positionals;
 };
+[[noreturn]] void stdin_read_error(int reason) {
+  throw Error("Cannot read stdin: " + std::string(std::strerror(reason)));
+}
+bool stdin_is_dev_null() {
+  struct stat input {
+  }, null_device{};
+  return ::fstat(STDIN_FILENO, &input) == 0 && S_ISCHR(input.st_mode) &&
+         ::stat("/dev/null", &null_device) == 0 && S_ISCHR(null_device.st_mode) &&
+         input.st_rdev == null_device.st_rdev;
+}
 std::string stdin_text(const Cancellation &cancel, bool optional = false) {
+  for (;;) {
+    cancel.check();
+    const int flags = ::fcntl(STDIN_FILENO, F_GETFL);
+    const int error = errno;
+    cancel.check();
+    if (flags >= 0) {
+      if ((flags & O_ACCMODE) != O_WRONLY)
+        break;
+      if (optional && stdin_is_dev_null())
+        return {};
+      stdin_read_error(EBADF);
+    }
+    if (optional && error == EBADF)
+      return {};
+    if (error != EINTR)
+      stdin_read_error(error);
+  }
+
   std::string out;
   char buffer[8192];
   for (;;) {
@@ -110,7 +138,7 @@ std::string stdin_text(const Cancellation &cancel, bool optional = false) {
         return out;
       if (error == EINTR || error == EAGAIN || error == EWOULDBLOCK)
         continue;
-      throw Error("Cannot read stdin: " + std::string(std::strerror(error)));
+      stdin_read_error(error);
     }
     if (count == 0)
       return out;
