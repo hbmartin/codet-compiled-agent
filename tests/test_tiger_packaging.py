@@ -803,10 +803,7 @@ class ArchivePublication(unittest.TestCase):
                     checksum.unlink()
                 survivors = {path: path.stat().st_ino for path in pinned.parent.iterdir()}
 
-                unsupported = OSError(errno.ENOTSUP, "fixture hard links unsupported")
-                with patch.object(distribution.os, "link", side_effect=unsupported) as link:
-                    distribution.publish_archive(self.old, archive)
-                link.assert_not_called()
+                distribution.publish_archive(self.old, archive)
 
                 self.assertEqual(archive.resolve(strict=True), pinned)
                 self.check_pair(archive, b"old archive")
@@ -814,29 +811,63 @@ class ArchivePublication(unittest.TestCase):
                 for path, inode in survivors.items():
                     self.assertEqual(path.stat().st_ino, inode)
 
-    def test_repair_rejects_a_member_created_during_staging(self):
+    def test_repair_rejects_a_member_created_at_installation(self):
+        def with_competing_writer(install, member):
+            def install_member(source, destination):
+                if destination == member:
+                    member.write_bytes(b"concurrent member")
+                return install(source, destination)
+            return install_member
+
+        for missing_archive in (True, False):
+            with self.subTest(missing_archive=missing_archive):
+                folder = self.root.resolve() / str(missing_archive)
+                folder.mkdir()
+                archive = folder / self.archive.name
+                distribution.publish_archive(self.old, archive)
+                pinned = archive.resolve(strict=True)
+                checksum = pinned.with_name(self.checksum.name)
+                missing, survivor = (pinned, checksum) if missing_archive else (checksum, pinned)
+                survivor_inode = survivor.stat().st_ino
+                store = pinned.parent.parent
+                distribution.publish_archive(self.new, archive)
+                pointers = tuple(os.readlink(store / name) for name in ("current", "previous"))
+                missing.unlink()
+
+                with (
+                    patch.object(os, "link", side_effect=with_competing_writer(os.link, missing)),
+                    patch.object(os, "rename", side_effect=with_competing_writer(os.rename, missing)),
+                    self.assertRaisesRegex(FileExistsError, "Archive generation member appeared") as error,
+                ):
+                    distribution.publish_archive(self.old, archive)
+                self.assertEqual(error.exception.filename, missing)
+                self.assertEqual(tuple(os.readlink(store / name) for name in ("current", "previous")),
+                                 pointers)
+                self.check_pair(archive, b"new archive")
+                self.assertEqual(missing.read_bytes(), b"concurrent member")
+                self.assertEqual(survivor.stat().st_ino, survivor_inode)
+
+    def test_repair_reports_unsupported_hard_links(self):
         distribution.publish_archive(self.old, self.archive)
         pinned = self.archive.resolve(strict=True)
         checksum = pinned.with_name(self.checksum.name)
         checksum_inode = checksum.stat().st_ino
         distribution.publish_archive(self.new, self.archive)
         pinned.unlink()
-        sync_path = distribution.sync_path
-
-        def add_member_after_stage_sync(path):
-            sync_path(path)
-            if path.name == pinned.name and path.parent.name.startswith("generation-"):
-                pinned.write_bytes(b"concurrent member")
-
-        with patch.object(distribution, "sync_path", side_effect=add_member_after_stage_sync):
-            with self.assertRaisesRegex(FileExistsError, "Archive generation member appeared"):
-                distribution.publish_archive(self.old, self.archive)
+        unsupported = OSError(errno.ENOTSUP, "fixture hard links unsupported")
+        with (
+            patch.object(os, "link", side_effect=unsupported),
+            self.assertRaisesRegex(OSError, "Archive generation repair requires hard links") as error,
+        ):
+            distribution.publish_archive(self.old, self.archive)
+        self.assertEqual(error.exception.errno, errno.ENOTSUP)
+        self.assertEqual(Path(error.exception.filename).resolve(), pinned)
         self.check_pair(self.archive, b"new archive")
-        self.assertEqual(pinned.read_bytes(), b"concurrent member")
+        self.assertFalse(pinned.exists())
         self.assertEqual(checksum.stat().st_ino, checksum_inode)
 
     def test_republication_accepts_finder_metadata_only_on_a_verified_pair(self):
-        for kind in ("complete", "partial", "bad-checksum", "symlink"):
+        for kind in ("complete", "partial", "bad-checksum", "symlink", "directory", "appledouble"):
             with self.subTest(kind=kind):
                 folder = self.root / kind
                 folder.mkdir()
@@ -848,6 +879,10 @@ class ArchivePublication(unittest.TestCase):
                 distribution.publish_archive(self.new, archive)
                 if kind == "symlink":
                     metadata.symlink_to(self.old)
+                elif kind == "directory":
+                    metadata.mkdir()
+                elif kind == "appledouble":
+                    metadata.with_name("._.DS_Store").write_bytes(b"AppleDouble file")
                 else:
                     metadata.write_bytes(b"finder metadata")
                 if kind == "partial":
@@ -864,6 +899,60 @@ class ArchivePublication(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "Invalid stored archive generation"):
                         distribution.publish_archive(self.old, archive)
                     self.check_pair(archive, b"new archive")
+
+    def test_republication_tolerates_finder_metadata_disappearing_after_listing(self):
+        archive = self.root.resolve() / self.archive.name
+        distribution.publish_archive(self.old, archive)
+        pinned = archive.resolve(strict=True)
+        distribution.publish_archive(self.new, archive)
+        metadata = pinned.parent / ".DS_Store"
+        metadata.write_bytes(b"finder metadata")
+        lstat = Path.lstat
+
+        def lstat_after_finder_removal(path):
+            if path == metadata:
+                metadata.unlink()
+            return lstat(path)
+
+        with patch.object(Path, "lstat", lstat_after_finder_removal):
+            distribution.publish_archive(self.old, archive)
+        self.assertFalse(metadata.exists())
+        self.assertEqual(archive.resolve(strict=True), pinned)
+        self.check_pair(archive, b"old archive")
+
+    def test_pruning_accepts_only_regular_finder_metadata(self):
+        third = self.root / "third"
+        third.write_bytes(b"third archive")
+        grace = distribution.GENERATION_GRACE
+        for kind in ("regular", "symlink", "directory"):
+            with self.subTest(kind=kind):
+                folder = self.root / kind
+                folder.mkdir()
+                archive = folder / self.archive.name
+                distribution.publish_archive(self.old, archive)
+                pinned = archive.resolve(strict=True)
+                metadata = pinned.parent / ".DS_Store"
+                if kind == "regular":
+                    metadata.write_bytes(b"finder metadata")
+                elif kind == "symlink":
+                    metadata.symlink_to(self.old)
+                else:
+                    metadata.mkdir()
+                distribution.publish_archive(self.new, archive)
+                now = int(pinned.parent.stat().st_mtime) + 60
+                with patch.object(distribution.time, "time", return_value=now):
+                    distribution.publish_archive(third, archive)
+                with patch.object(distribution.time, "time", return_value=now + grace - 1):
+                    distribution.publish_archive(third, archive)
+                self.check_pair(pinned, b"old archive")
+                with patch.object(distribution.time, "time", return_value=now + grace + 1):
+                    distribution.publish_archive(third, archive)
+                if kind == "regular":
+                    self.assertFalse(pinned.parent.exists())
+                else:
+                    self.check_pair(pinned, b"old archive")
+                self.check_pair(archive, b"third archive")
+                self.check_pair(pinned.parent.parent / "previous" / archive.name, b"new archive")
 
     def test_republication_rejects_invalid_surviving_generation_members(self):
         for kind in ("archive", "checksum", "extra", "symlink", "generation-symlink"):
