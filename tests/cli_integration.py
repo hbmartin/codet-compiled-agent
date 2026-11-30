@@ -302,6 +302,35 @@ class CliTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Cannot read stdin', result.stderr)
         self.assertEqual(len(self.server.requests), 1)
+        reader, writer = os.pipe()
+        try:
+            result = subprocess.run([BIN, '-C', str(self.workspace), 'exec', '--ephemeral', prompt],
+                                    stdin=writer, text=True, capture_output=True,
+                                    env=self.env, timeout=5)
+        finally:
+            os.close(writer)
+            os.close(reader)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Cannot read stdin', result.stderr)
+        self.assertEqual(len(self.server.requests), 1)
+
+        with open(os.devnull, 'wb') as null:
+            result = subprocess.run([BIN, '-C', str(self.workspace), 'exec', '--ephemeral', prompt],
+                                    stdin=null, text=True, capture_output=True,
+                                    env=self.env, timeout=10)
+            null_login = subprocess.run([BIN, '-C', str(self.workspace), 'login', '--with-api-key'],
+                                        stdin=null, text=True, capture_output=True,
+                                        env=self.env, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.server.requests), 2)
+        self.assertEqual(self.server.requests[-1]['body']['messages'][-1]['content'], prompt)
+        self.assertNotEqual(null_login.returncode, 0)
+        self.assertIn('Cannot read stdin', null_login.stderr)
+        piped = self.run_cli('exec', '--ephemeral', input='Prompt from the read end of a pipe')
+        self.assertEqual(piped.returncode, 0, piped.stderr)
+        self.assertEqual(len(self.server.requests), 3)
+        self.assertEqual(self.server.requests[-1]['body']['messages'][-1]['content'],
+                         'Prompt from the read end of a pipe')
         login = closed_stdin('login', '--with-api-key')
         self.assertNotEqual(login.returncode, 0)
         self.assertIn('Cannot read stdin', login.stderr)

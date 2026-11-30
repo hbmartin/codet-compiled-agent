@@ -1999,22 +1999,48 @@ TEST_F(PublicationFault, ReceiptPathIsReportedWhenDiagnosticConstructionCannotAl
   EXPECT_EQ(receipts, 1u);
 }
 
-TEST_F(PublicationFault, RollbackFormattingAllocationFailureJournalsRetainedFile) {
+TEST_F(PublicationFault, RollbackAllocationFailuresJournalRetainedFiles) {
+  enum class Failure { batch_report, private_report, archive_message, archive_metadata };
+  struct ArchiveFailure : std::bad_alloc {
+    const char *message;
+    mutable bool fail_formatting;
+    explicit ArchiveFailure(Failure mode)
+        : message(mode == Failure::archive_message ? "fixture rollback archive allocation failure"
+                                                   : "archive failed"),
+          fail_formatting(mode == Failure::archive_message) {}
+    const char *what() const noexcept override {
+      if (fail_formatting) {
+        fail_formatting = false;
+        fault::arm();
+      }
+      return message;
+    }
+  };
   struct RecoveryFiles : FileSystem, PatchFileOps {
     NativeFileSystem native;
     Cancellation &cancel;
     fs::path source, destination;
     mutable fs::path saved;
     bool private_restore;
+    bool fail_archive;
+    ArchiveFailure archive_failure;
     Error collision{"fixture link collision"};
 
-    RecoveryFiles(Cancellation &token, const fs::path &root, bool restore)
+    RecoveryFiles(Cancellation &token, const fs::path &root, Failure mode)
         : cancel(token), source(root / "source"), destination(root / "destination"),
-          private_restore(restore) {}
+          private_restore(mode == Failure::private_report),
+          fail_archive(mode == Failure::archive_message || mode == Failure::archive_metadata),
+          archive_failure(mode) {}
     std::string read(const fs::path &path, size_t limit) const override {
       return native.read(path, limit);
     }
     void atomic_write(const fs::path &path, const std::string &bytes, bool secret) override {
+      if (fail_archive && path.parent_path().parent_path().filename() == "results") {
+        // Keep the fault armed across archive unwinding for the short message.
+        if (!archive_failure.fail_formatting)
+          fault::arm();
+        throw archive_failure;
+      }
       native.atomic_write(path, bytes, secret);
     }
     fs::path canonical(const fs::path &path) const override {
@@ -2041,7 +2067,8 @@ TEST_F(PublicationFault, RollbackFormattingAllocationFailureJournalsRetainedFile
     void link_exclusive(const fs::path &from, const fs::path &to) const override {
       if (cancel.requested && to == source) {
         saved = from;
-        fault::arm();
+        if (!fail_archive)
+          fault::arm();
         throw collision;
       }
       PatchFileOps::link_exclusive(from, to);
@@ -2064,8 +2091,9 @@ TEST_F(PublicationFault, RollbackFormattingAllocationFailureJournalsRetainedFile
       return result;
     }
   };
-  for (const bool private_restore : {false, true}) {
-    SCOPED_TRACE(private_restore);
+  for (const auto mode : {Failure::batch_report, Failure::private_report, Failure::archive_message,
+                          Failure::archive_metadata}) {
+    SCOPED_TRACE(static_cast<int>(mode));
     TempDirectory temp;
     Config config;
     config.home = temp.root / "home";
@@ -2074,10 +2102,10 @@ TEST_F(PublicationFault, RollbackFormattingAllocationFailureJournalsRetainedFile
     config.provider = "openai";
     config.model = "fixture";
     config.permission_mode = "bypass";
-    config.tool_output_limit = 8192;
     fs::create_directories(config.cwd);
     Cancellation cancel;
-    RecoveryFiles files(cancel, config.cwd, private_restore);
+    RecoveryFiles files(cancel, config.cwd, mode);
+    config.tool_output_limit = files.fail_archive ? 128 : 8192;
     files.atomic_write(files.source, "original\n", false);
     NativeProcesses processes;
     NoHttp http;
@@ -2085,7 +2113,7 @@ TEST_F(PublicationFault, RollbackFormattingAllocationFailureJournalsRetainedFile
     StateStore store(config.home);
     auto session = store.create();
     OnePatch provider;
-    const std::string move = private_restore ? "" : "*** Move to: destination\n";
+    const std::string move = files.private_restore ? "" : "*** Move to: destination\n";
     provider.patch = {"patch-once",
                       "apply_patch",
                       {{"patch", "*** Begin Patch\n*** Update File: source\n" + move +
@@ -2099,7 +2127,8 @@ TEST_F(PublicationFault, RollbackFormattingAllocationFailureJournalsRetainedFile
       FAIL() << "expected a fatal turn failure";
     } catch (const Error &error) {
       EXPECT_NE(error.code, 130);
-      EXPECT_STREQ(error.what(), std::bad_alloc().what());
+      EXPECT_STREQ(error.what(),
+                   files.fail_archive ? files.archive_failure.message : std::bad_alloc().what());
     }
     ASSERT_TRUE(fault::fired);
     ASSERT_FALSE(files.saved.empty());
@@ -2107,7 +2136,7 @@ TEST_F(PublicationFault, RollbackFormattingAllocationFailureJournalsRetainedFile
     EXPECT_EQ(provider.requests, 1);
     EXPECT_EQ(files.native.read(files.source), "competing\n");
     EXPECT_EQ(files.native.read(files.saved), "original\n");
-    EXPECT_EQ(fs::exists(files.destination), !private_restore);
+    EXPECT_EQ(fs::exists(files.destination), !files.private_restore);
     EXPECT_FALSE(fs::exists(config.cwd / "later"));
     StateStore reopened(config.home);
     const auto recovered = reopened.load_id(session.id);
@@ -2115,7 +2144,21 @@ TEST_F(PublicationFault, RollbackFormattingAllocationFailureJournalsRetainedFile
     const auto result = Json::parse(recovered.messages.back().text);
     EXPECT_EQ(result.at("metadata").at("recovery"), "rollback_incomplete");
     const auto report = result.at("content").get<std::string>();
-    EXPECT_NE(report.find("detailed report unavailable"), std::string::npos);
+    if (files.fail_archive) {
+      EXPECT_FALSE(result.at("metadata").contains("capture_error"));
+      EXPECT_TRUE(recovered.messages.back().result_file.empty());
+      EXPECT_GT(report.size(), config.tool_output_limit);
+      EXPECT_NE(report.find("fixture link collision"), std::string::npos);
+    } else {
+      EXPECT_NE(report.find("detailed report unavailable"), std::string::npos);
+      EXPECT_NE(report.find("Original failure: Interrupted"), std::string::npos);
+      if (files.private_restore)
+        EXPECT_NE(report.find("Could not link captured file at " + files.source.string() +
+                              "; retained at " + files.saved.string()),
+                  std::string::npos);
+      else
+        EXPECT_NE(report.find("(before-image: " + files.saved.string() + ")"), std::string::npos);
+    }
     EXPECT_NE(report.find(files.saved.string()), std::string::npos);
   }
 }

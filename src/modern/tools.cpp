@@ -896,9 +896,12 @@ std::string Tools::retain_result_impl(Message &message, RecoveryCandidate *candi
     if (!private_anchor(root) || fs::is_symlink(root) || fs::is_symlink(root / "results") ||
         fs::is_symlink(path.parent_path()) || fs::is_symlink(path))
       throw Error("Invalid private result storage");
-    auto identity = safe_json(Json(message));
-    identity.erase("previewed");
-    const auto content = identity.dump();
+    // The JSON destructor can allocate. Release this copy before archive I/O.
+    const auto content = [&] {
+      auto identity = safe_json(Json(message));
+      identity.erase("previewed");
+      return identity.dump();
+    }();
     const auto hash = digest(content);
     if (candidate) {
       candidate->content_digest = hash;
@@ -1306,7 +1309,12 @@ ToolResult Tools::execute(const ToolCall &call, const Cancellation &cancel) {
         // Without a durable archive, the journal itself must carry every recovery path.
         result.failure_after_completion =
             stronger_patch_failure(result.failure_after_completion, std::current_exception());
-        result.metadata["capture_error"] = bounded_text(archive_error.what(), 512);
+        try {
+          result.metadata.emplace("capture_error", bounded_text(archive_error.what(), 512));
+        } catch (...) {
+          result.failure_after_completion =
+              stronger_patch_failure(result.failure_after_completion, std::current_exception());
+        }
       }
     }
     return result;

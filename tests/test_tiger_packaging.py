@@ -487,6 +487,9 @@ class ArchivePublication(unittest.TestCase):
         pinned = self.archive.resolve(strict=True)
         distribution.publish_archive(self.new, self.archive)
         current = self.archive.resolve(strict=True)
+        marker = distribution.retirement_marker(pinned.parent.parent, pinned.parent.name)
+        marker.touch()
+        os.utime(marker, (0, 0))
         publish = distribution.replace_link
 
         def interrupted(scratch, destination, target):
@@ -498,12 +501,92 @@ class ArchivePublication(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "injected interruption"):
                 distribution.publish_archive(third, self.archive)
         self.assertEqual(self.archive.resolve(strict=True), current)
+        self.assertFalse(marker.exists())
         os.utime(pinned.parent, (0, 0))
         distribution.publish_archive(self.new, self.archive)
         self.check_pair(pinned, b"old archive")
         distribution.publish_archive(third, self.archive)
         self.check_pair(current, b"new archive")
         self.check_pair(self.archive, b"third archive")
+
+    def test_handoff_clears_stale_markers_for_both_protected_generations(self):
+        third, fourth, fifth = (self.root / label for label in ("third", "fourth", "fifth"))
+        for path in (third, fourth, fifth):
+            path.write_text(path.name)
+        distribution.publish_archive(self.old, self.archive)
+        pinned = self.archive.resolve(strict=True)
+        store = pinned.parent.parent
+        distribution.publish_archive(self.new, self.archive)
+        distribution.publish_archive(third, self.archive)
+        former_current = self.archive.resolve(strict=True)
+        former_marker = distribution.retirement_marker(store, former_current.parent.name)
+        marker = distribution.retirement_marker(store, pinned.parent.name)
+        first_stamp = marker.stat().st_mtime
+        grace = distribution.GENERATION_GRACE
+
+        # Simulate a publisher that selects a generation without clearing either marker.
+        former_marker.touch()
+        os.utime(former_marker, (first_stamp, first_stamp))
+        with tempfile.TemporaryDirectory(dir=store) as scratch:
+            distribution.replace_link(Path(scratch), store / "previous", former_current.parent.name)
+            distribution.replace_link(Path(scratch), store / "current", pinned.parent.name)
+
+        now = first_stamp + grace + 60
+        with patch.object(distribution.time, "time", return_value=now):
+            distribution.publish_archive(fourth, self.archive)
+        self.check_pair(pinned, b"old archive")
+        self.check_pair(former_current, b"third")
+        self.assertFalse(marker.exists())
+        self.assertAlmostEqual(former_marker.stat().st_mtime, now, places=4)
+        with patch.object(distribution.time, "time", return_value=now + 1):
+            distribution.publish_archive(fifth, self.archive)
+        self.assertAlmostEqual(marker.stat().st_mtime, now + 1, places=4)
+        with patch.object(distribution.time, "time", return_value=now + grace):
+            distribution.publish_archive(fifth, self.archive)
+        self.check_pair(pinned, b"old archive")
+        with patch.object(distribution.time, "time", return_value=now + grace + 2):
+            distribution.publish_archive(fifth, self.archive)
+        self.assertFalse(pinned.parent.exists())
+
+    def test_newer_legacy_directory_stamp_restarts_grace(self):
+        third = self.root / "third"
+        third.write_bytes(b"third archive")
+        distribution.publish_archive(self.old, self.archive)
+        pinned = self.archive.resolve(strict=True)
+        marker = distribution.retirement_marker(pinned.parent.parent, pinned.parent.name)
+        distribution.publish_archive(self.new, self.archive)
+        distribution.publish_archive(third, self.archive)
+        grace = distribution.GENERATION_GRACE
+        now = marker.stat().st_mtime + grace + 60
+        os.utime(pinned.parent, (now - 1, now - 1))
+        with patch.object(distribution.time, "time", return_value=now):
+            distribution.publish_archive(third, self.archive)
+        self.assertAlmostEqual(marker.stat().st_mtime, now, places=4)
+        with patch.object(distribution.time, "time", return_value=now + grace - 1):
+            distribution.publish_archive(third, self.archive)
+        self.check_pair(pinned, b"old archive")
+        with patch.object(distribution.time, "time", return_value=now + grace + 1):
+            distribution.publish_archive(third, self.archive)
+        self.assertFalse(pinned.parent.exists())
+
+    def test_collection_removes_only_well_formed_orphan_markers(self):
+        distribution.publish_archive(self.old, self.archive)
+        store = self.archive.resolve(strict=True).parent.parent
+        orphan, nonempty, linked, directory = (
+            distribution.retirement_marker(store, char * 64) for char in "0123"
+        )
+        orphan.touch()
+        nonempty.write_text("preserve")
+        linked.symlink_to(nonempty)
+        directory.mkdir()
+        unknown = store / ".retired-unrecognized"
+        unknown.touch()
+        distribution.publish_archive(self.new, self.archive)
+        self.assertFalse(orphan.exists())
+        self.assertEqual(nonempty.read_text(), "preserve")
+        self.assertTrue(linked.is_symlink())
+        self.assertTrue(directory.is_dir())
+        self.assertTrue(unknown.is_file())
 
     def test_legacy_mismatch_is_preserved(self):
         self.archive.write_bytes(b"legacy")
