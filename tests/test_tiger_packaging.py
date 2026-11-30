@@ -588,6 +588,66 @@ class ArchivePublication(unittest.TestCase):
         self.assertTrue(directory.is_dir())
         self.assertTrue(unknown.is_file())
 
+    def test_reselection_clears_malformed_markers_on_the_protected_pair(self):
+        distribution.publish_archive(self.old, self.archive)
+        previous = self.archive.resolve(strict=True)
+        distribution.publish_archive(self.new, self.archive)
+        current = self.archive.resolve(strict=True)
+        store = current.parent.parent
+        prior_marker = distribution.retirement_marker(store, previous.parent.name)
+        current_marker = distribution.retirement_marker(store, current.parent.name)
+        prior_marker.write_text("malformed retirement")
+        current_marker.symlink_to(previous)
+
+        distribution.publish_archive(self.new, self.archive)
+
+        self.assertFalse(prior_marker.exists())
+        self.assertFalse(os.path.lexists(current_marker))
+        self.check_pair(previous, b"old archive")
+        self.check_pair(self.archive, b"new archive")
+
+    def test_partial_prune_is_retried_without_blocking_reselection(self):
+        third = self.root / "third"
+        third.write_bytes(b"third archive")
+        distribution.publish_archive(self.old, self.archive)
+        pinned = self.archive.resolve(strict=True)
+        store, digest = pinned.parent.parent, pinned.parent.name
+        marker = distribution.retirement_marker(store, digest)
+        pending = store / (".pruning-" + digest)
+        distribution.publish_archive(self.new, self.archive)
+        previous = self.archive.resolve(strict=True)
+        distribution.publish_archive(third, self.archive)
+        grace_end = marker.stat().st_mtime + distribution.GENERATION_GRACE + 1
+        remove = distribution.shutil.rmtree
+
+        def partial(path, *args, **kwargs):
+            if Path(path).resolve() in (pending, pinned.parent):
+                (Path(path) / self.archive.name).unlink()
+                raise PermissionError("fixture removal failed after unlink")
+            remove(path, *args, **kwargs)
+
+        warning = io.StringIO()
+        with (
+            patch.object(distribution.time, "time", return_value=grace_end),
+            patch.object(distribution.shutil, "rmtree", side_effect=partial),
+            contextlib.redirect_stderr(warning),
+        ):
+            distribution.publish_archive(third, self.archive)
+        self.assertIn("fixture removal failed after unlink", warning.getvalue())
+        self.assertFalse(pinned.parent.exists())
+        self.assertFalse(marker.exists())
+        self.assertFalse((pending / self.archive.name).exists())
+        self.assertTrue((pending / self.checksum.name).is_file())
+        self.check_pair(previous, b"new archive")
+        self.check_pair(self.archive, b"third archive")
+
+        distribution.publish_archive(self.old, self.archive)
+
+        self.assertFalse(pending.exists())
+        self.assertEqual(self.archive.resolve(strict=True), pinned)
+        self.check_pair(self.archive, b"old archive")
+        self.check_pair(store / "previous" / self.archive.name, b"third archive")
+
     def test_legacy_mismatch_is_preserved(self):
         self.archive.write_bytes(b"legacy")
         self.checksum.write_bytes(b"bad")

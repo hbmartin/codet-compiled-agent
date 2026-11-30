@@ -887,56 +887,66 @@ std::string Tools::retain_result(Message &message) {
   return retain_result_impl(message, nullptr);
 }
 std::string Tools::retain_result_impl(Message &message, RecoveryCandidate *candidate) {
-  if (message.result_file.empty()) {
-    if (message.message_id.empty())
-      message.message_id = unique_id();
-    const auto root = artifact_directory(config_);
-    const fs::path path = result_reference(message);
-    const auto ref = path.lexically_relative(root);
-    if (!private_anchor(root) || fs::is_symlink(root) || fs::is_symlink(root / "results") ||
-        fs::is_symlink(path.parent_path()) || fs::is_symlink(path))
-      throw Error("Invalid private result storage");
-    // The JSON destructor can allocate. Release this copy before archive I/O.
-    const auto content = [&] {
-      auto identity = safe_json(Json(message));
-      identity.erase("previewed");
-      return identity.dump();
-    }();
-    const auto hash = digest(content);
-    if (candidate) {
-      candidate->content_digest = hash;
-      candidate->bytes = content.size();
-    }
-    const auto cached = archived_results_.find(message.message_id);
-    bool published = cached != archived_results_.end() && cached->second.first == hash &&
-                     cached->second.second == path.string() && private_regular(files_, root, path);
-    if (!published && private_regular(files_, root, path)) {
-      // Earlier archives included the optional presentation flag (at most 18 bytes).
-      auto archived = Json::parse(files_.read(path, content.size() + 32), nullptr, false);
-      if (!archived.is_object() ||
-          (archived.contains("previewed") && !archived.at("previewed").is_boolean()))
-        throw Error("Invalid archived message");
-      archived.erase("previewed");
-      if (archived.dump() != content)
-        throw Error("Archived message identity changed");
-      published = true;
-    }
-    if (!published) {
-      fs::create_directories(path.parent_path());
-      for (const auto &dir : {root, root / "results", path.parent_path()})
-        if (::chmod(dir.c_str(), 0700))
-          throw Error("Cannot protect private result directory");
-      files_.atomic_write(path, content, true);
-    }
-    // Keep retry reuse bounded independently of session length.
-    if (archived_results_.size() >= 256)
-      archived_results_.clear();
-    archived_results_[message.message_id] = {hash, path.string()};
-    message.result_file = ref.string();
+  if (!message.result_file.empty()) {
+    auto path = result_reference(message);
+    referenced_results_.insert(fs::absolute(path).lexically_normal());
+    return path;
   }
-  const auto path = result_reference(message);
-  referenced_results_.insert(fs::absolute(path).lexically_normal());
-  return path;
+  if (message.message_id.empty())
+    message.message_id = unique_id();
+  const auto root = artifact_directory(config_);
+  auto filename = result_reference(message);
+  const fs::path path = filename;
+  auto ref = path.lexically_relative(root).string();
+  if (!private_anchor(root) || fs::is_symlink(root) || fs::is_symlink(root / "results") ||
+      fs::is_symlink(path.parent_path()) || fs::is_symlink(path))
+    throw Error("Invalid private result storage");
+  // The JSON destructor can allocate. Release this copy before archive I/O.
+  const auto content = [&] {
+    auto identity = safe_json(Json(message));
+    identity.erase("previewed");
+    return identity.dump();
+  }();
+  const auto hash = digest(content);
+  if (candidate) {
+    candidate->content_digest = hash;
+    candidate->bytes = content.size();
+  }
+  const auto cached = archived_results_.find(message.message_id);
+  bool published = cached != archived_results_.end() && cached->second.first == hash &&
+                   cached->second.second == filename && private_regular(files_, root, path);
+  if (!published && private_regular(files_, root, path)) {
+    // Earlier archives included the optional presentation flag (at most 18 bytes).
+    auto archived = Json::parse(files_.read(path, content.size() + 32), nullptr, false);
+    if (!archived.is_object() ||
+        (archived.contains("previewed") && !archived.at("previewed").is_boolean()))
+      throw Error("Invalid archived message");
+    archived.erase("previewed");
+    if (archived.dump() != content)
+      throw Error("Archived message identity changed");
+    published = true;
+  }
+  // Prepare the index entries before writing. Merging transfers the nodes without allocating.
+  decltype(archived_results_) archive;
+  archive.emplace(message.message_id, std::make_pair(hash, filename));
+  decltype(referenced_results_) reference;
+  reference.emplace(fs::absolute(path).lexically_normal());
+  if (!published) {
+    fs::create_directories(path.parent_path());
+    for (const auto &dir : {root, root / "results", path.parent_path()})
+      if (::chmod(dir.c_str(), 0700))
+        throw Error("Cannot protect private result directory");
+    files_.atomic_write(path, content, true);
+  }
+  // Keep retry reuse bounded independently of session length.
+  if (archived_results_.size() >= 256)
+    archived_results_.clear();
+  else if (cached != archived_results_.end())
+    archived_results_.erase(cached);
+  archived_results_.merge(archive);
+  referenced_results_.merge(reference);
+  message.result_file = std::move(ref);
+  return filename;
 }
 Json Tools::authored_hook_input(const ToolCall &call) const {
   if (call.name == "exec_command" && call.arguments.is_object()) {
@@ -1291,21 +1301,33 @@ ToolResult Tools::execute(const ToolCall &call, const Cancellation &cancel) {
       }
     }
     if (result.content.size() > response_limit) {
+      auto path = result.metadata.end(), truncated = result.metadata.end();
       try {
+        // JSON container destruction can allocate. These hook inputs are no longer needed.
+        invocation = nullptr;
+        effective.arguments = nullptr;
         Message report;
         report.role = "tool";
+        report.message_id = unique_id();
         report.tool_call_id = call.id;
         report.text =
             Json({{"content", result.content}, {"is_error", true}, {"metadata", result.metadata}})
                 .dump();
-        result.metadata["result_path"] = retain_result(report);
-        result.metadata["projection_truncated"] = true;
-        result.message_id = std::move(report.message_id);
-        result.result_file = std::move(report.result_file);
-        result.content = bounded_text(
+        auto preview = bounded_text(
             "Patch rollback needs attention. Read the full recovery report at result_path.",
             response_limit);
+        // Prepare the projection before publication, retaining the inline report on failure.
+        path = result.metadata.emplace("result_path", result_reference(report)).first;
+        truncated = result.metadata.emplace("projection_truncated", true).first;
+        retain_result(report);
+        result.message_id = std::move(report.message_id);
+        result.result_file = std::move(report.result_file);
+        result.content = std::move(preview);
       } catch (const std::exception &archive_error) {
+        if (path != result.metadata.end())
+          result.metadata.erase(path);
+        if (truncated != result.metadata.end())
+          result.metadata.erase(truncated);
         // Without a durable archive, the journal itself must carry every recovery path.
         result.failure_after_completion =
             stronger_patch_failure(result.failure_after_completion, std::current_exception());

@@ -249,8 +249,6 @@ def is_retirement_marker(status):
 
 def clear_retirement(marker):
     try:
-        if not is_retirement_marker(marker.lstat()):
-            return
         marker.unlink()
     except FileNotFoundError:
         return
@@ -307,6 +305,9 @@ def prune_archive_store(store, scratch, name, current, previous):
                 if path.name.startswith(".stage-"):
                     if now - status.st_mtime_ns < grace:
                         continue
+                elif re.fullmatch(r"\.pruning-[0-9a-f]{64}", path.name):
+                    # A previous prune moved this generation out of the reader namespace.
+                    sync_path(store)
                 else:
                     if (not prune_generations or path.name in (current, previous)
                             or not re.fullmatch(r"[0-9a-f]{64}", path.name)):
@@ -325,6 +326,13 @@ def prune_archive_store(store, scratch, name, current, previous):
                         continue
                     if now - retired.st_mtime_ns < grace or not archive_generation(path, name):
                         continue
+                    pending = path.with_name(".pruning-" + path.name)
+                    if os.path.lexists(pending):
+                        # The pending deletion is collected separately, even if it is incomplete.
+                        raise ValueError("Archive prune destination already exists: " + str(pending))
+                    path.rename(pending)
+                    path = pending
+                    sync_path(store)
                     clear_retirement(marker)
                 shutil.rmtree(path)
                 removed = True

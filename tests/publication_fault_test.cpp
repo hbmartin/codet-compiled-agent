@@ -2146,6 +2146,8 @@ TEST_F(PublicationFault, RollbackAllocationFailuresJournalRetainedFiles) {
     const auto report = result.at("content").get<std::string>();
     if (files.fail_archive) {
       EXPECT_FALSE(result.at("metadata").contains("capture_error"));
+      EXPECT_FALSE(result.at("metadata").contains("result_path"));
+      EXPECT_FALSE(result.at("metadata").contains("projection_truncated"));
       EXPECT_TRUE(recovered.messages.back().result_file.empty());
       EXPECT_GT(report.size(), config.tool_output_limit);
       EXPECT_NE(report.find("fixture link collision"), std::string::npos);
@@ -2161,6 +2163,71 @@ TEST_F(PublicationFault, RollbackAllocationFailuresJournalRetainedFiles) {
     }
     EXPECT_NE(report.find(files.saved.string()), std::string::npos);
   }
+}
+TEST_F(PublicationFault, ArchivedRollbackReportNeedsNoAllocationAfterPublication) {
+  const std::string full_report =
+      "Patch rollback needs attention. Retained at " + std::string(4096, 'p');
+  struct RecoveryFiles : FileSystem {
+    NativeFileSystem native;
+    const std::string &report;
+    bool wrote_archive = false;
+    explicit RecoveryFiles(const std::string &text) : report(text) {}
+    std::string read(const fs::path &path, size_t limit) const override {
+      return native.read(path, limit);
+    }
+    void atomic_write(const fs::path &path, const std::string &bytes, bool secret) override {
+      native.atomic_write(path, bytes, secret);
+      if (path.parent_path().parent_path().filename() == "results") {
+        wrote_archive = true;
+        fault::arm();
+      }
+    }
+    fs::path canonical(const fs::path &path) const override {
+      return native.canonical(path);
+    }
+    void remove(const fs::path &path) override {
+      native.remove(path);
+    }
+    void publish_patch(const std::vector<PatchChange> &, const Cancellation &) override {
+      throw IncompletePatchRollback(report, 130, std::make_exception_ptr(Error("Interrupted", 130)),
+                                    {});
+    }
+  } files(full_report);
+  TempDirectory temp;
+  Config config;
+  config.home = temp.root / "home";
+  config.cwd = fs::canonical(temp.root) / "work";
+  config.roots = {config.cwd};
+  config.permission_mode = "bypass";
+  config.tool_output_limit = 128;
+  fs::create_directories(config.cwd);
+  NativeProcesses processes;
+  NoHttp http;
+  SystemClock clock;
+  Tools tools(config, files, processes, http, clock);
+  const ToolCall call{"patch-once",
+                      "apply_patch",
+                      {{"patch", "*** Begin Patch\n*** Add File: added\n+text\n*** End Patch"}}};
+  fault::fired = false;
+  const auto result = tools.execute(call, Cancellation{});
+  const bool allocation_after_write = fault::fired;
+  fault::disable();
+
+  ASSERT_TRUE(files.wrote_archive);
+  EXPECT_FALSE(allocation_after_write);
+  EXPECT_TRUE(result.error);
+  EXPECT_FALSE(result.metadata.contains("capture_error"));
+  EXPECT_TRUE(result.metadata.at("projection_truncated"));
+  EXPECT_LE(result.content.size(), config.tool_output_limit);
+  ASSERT_FALSE(result.result_file.empty());
+  ASSERT_FALSE(result.message_id.empty());
+  const auto archive = artifact_directory(config) / result.result_file;
+  EXPECT_EQ(result.metadata.at("result_path"), archive.string());
+  const auto saved = Json::parse(files.native.read(archive));
+  EXPECT_EQ(saved.at("message_id"), result.message_id);
+  EXPECT_EQ(Json::parse(saved.at("text").get<std::string>()).at("content"), full_report);
+  ASSERT_TRUE(result.failure_after_completion);
+  EXPECT_THROW(std::rethrow_exception(result.failure_after_completion), IncompletePatchRollback);
 }
 #ifdef __APPLE__
 TEST_F(PublicationFault, PublishedAttributeListRetryUsesSyscallErrnoAcrossAllocation) {
