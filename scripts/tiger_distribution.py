@@ -1,5 +1,6 @@
 """Shared fail-closed inputs and deterministic archives for Tiger distributions."""
 
+import errno
 import fcntl
 import gzip
 import hashlib
@@ -176,6 +177,16 @@ def deterministic_archive(folder, destination, epoch):
 def sync_path(path):
     descriptor = os.open(path, os.O_RDONLY)
     try:
+        full_sync = getattr(fcntl, "F_FULLFSYNC", None)
+        if full_sync is not None:
+            try:
+                fcntl.fcntl(descriptor, full_sync)
+            except OSError as error:
+                if error.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP,
+                                       errno.ENOTTY, errno.ENOSYS):
+                    raise
+            else:
+                return
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
@@ -202,16 +213,21 @@ def store_generation(archive, store, scratch, name):
             raise ValueError(invalid)
         members = {entry.name for entry in generation.iterdir()}
     expected = {name, checksum_name}
+    missing = expected - members
+    extras = members - expected
+    if (extras == {".DS_Store"} and not missing
+            and stat.S_ISREG((generation / ".DS_Store").lstat().st_mode)):
+        extras.clear()
     stored_archive, stored_checksum = generation / name, generation / checksum_name
-    if (members - expected
+    if (extras
             or (name in members and (not stat.S_ISREG(stored_archive.lstat().st_mode)
                                     or file_hash(stored_archive) != digest))
             or (checksum_name in members and not archive_checksum_matches(stored_checksum, checksum))):
         raise ValueError(invalid)
-    missing = expected - members
     if not missing:
         # A previous repair may have inserted the final member before a sync failed.
         sync_path(generation)
+        sync_path(store)
         return digest
 
     candidate = scratch / ("generation-" + digest)
@@ -227,13 +243,20 @@ def store_generation(archive, store, scratch, name):
     if members:
         # An older publisher could stop after deleting one member. Preserve the surviving file.
         missing_name = missing.pop()
-        os.link(candidate / missing_name, generation / missing_name)
+        destination = generation / missing_name
+        try:
+            destination.lstat()
+        except FileNotFoundError:
+            os.rename(candidate / missing_name, destination)
+        else:
+            raise FileExistsError(errno.EEXIST, "Archive generation member appeared during repair",
+                                  destination)
         sync_path(generation)
     else:
         # Rename a complete pair into place, also replacing an empty legacy generation.
         sync_path(candidate)
         os.rename(candidate, generation)
-        sync_path(store)
+    sync_path(store)
     return digest
 
 
