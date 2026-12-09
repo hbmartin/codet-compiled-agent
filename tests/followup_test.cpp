@@ -60,6 +60,11 @@ TEST_F(Followup, SelectionRespectsConfiguredPairsAndExplicitFields) {
   EXPECT_EQ(selected.provider, "ollama");
   EXPECT_EQ(selected.model, "explicit");
 }
+TEST_F(Followup, FreshCodexSelectionUsesCurrentSubscriptionModel) {
+  config.configured = {"codex", ""};
+  EXPECT_EQ(resolve_selection(config).model, "gpt-6.2-sol");
+  EXPECT_EQ(resolve_selection(config, Selection{"codex", "saved"}).model, "saved");
+}
 TEST_F(Followup, EveryAdapterOmitsEmptyToolsAndKeepsNonemptyDeclarations) {
   CredentialStore credentials(config.home, files, clock);
   ApiProvider provider(http, credentials, clock);

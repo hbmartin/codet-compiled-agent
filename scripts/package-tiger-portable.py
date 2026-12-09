@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -36,6 +37,44 @@ def digest(path):
 
 def required_notices():
     return shared_required_notices(ROOT)
+
+
+def bundle_terminfo(source, destination):
+    destination.mkdir()
+    excluded_aliases = []
+    for entry in sorted(source.glob("*/*")):
+        if entry.name == ".DS_Store" or not (entry.is_symlink() or entry.is_file()):
+            continue
+        try:
+            target = entry.resolve(strict=True)
+        except (OSError, RuntimeError):
+            target = None
+        if target is None or not target.is_relative_to(source) or not target.is_file():
+            excluded_aliases.append(entry.relative_to(source).as_posix())
+            continue
+
+        # Tiger ncurses is built with --disable-mixed-case. The host's tic can
+        # use letter directories, so derive the target bucket from the name.
+        bucket = destination / f"{os.fsencode(entry.name)[0]:02x}"
+        bucket.mkdir(exist_ok=True)
+        bundled = bucket / entry.name
+        data = target.read_bytes()
+        if bundled.exists() and bundled.read_bytes() != data:
+            raise SystemExit("Conflicting terminal entry: " + entry.name)
+        bundled.write_bytes(data)
+
+    for name in (
+        "64/dumb",
+        "76/vt100",
+        "78/xterm",
+        "78/xterm-color",
+        "78/xterm-256color",
+        "73/screen",
+        "73/screen-256color",
+    ):
+        if not (destination / name).is_file():
+            raise SystemExit("Missing required terminal entry: " + name)
+    return excluded_aliases
 
 
 def main():
@@ -172,33 +211,12 @@ def main():
         terminfo = sysroot / prefix.lstrip("/") / "share/terminfo"
         if not terminfo.is_dir():
             raise SystemExit("Missing bundled terminfo")
-        shutil.copytree(terminfo, package / "share/terminfo", symlinks=True)
-        context.verify_copied_tree(prefix.lstrip("/") + "/share/terminfo", package / "share/terminfo")
-        terminal_root = (package / "share/terminfo").resolve()
-        report["excluded_terminfo_aliases"] = []
-        for path in terminal_root.rglob("*"):
-            if not path.is_symlink():
-                continue
-            try:
-                valid = path.resolve().is_relative_to(terminal_root) and path.resolve().is_file()
-            except (OSError, RuntimeError):
-                valid = False
-            if not valid:
-                report["excluded_terminfo_aliases"].append(str(path.relative_to(terminal_root)))
-                path.unlink()
-        # Case-insensitive staging can collapse obsolete aliases onto their own
-        # targets. Exclude those broken links, but require common Mac terminals.
-        for name in [
-            "d/dumb",
-            "v/vt100",
-            "x/xterm",
-            "x/xterm-color",
-            "x/xterm-256color",
-            "s/screen",
-            "s/screen-256color",
-        ]:
-            if not (terminal_root / name).is_file():
-                raise SystemExit("Missing required terminal entry: " + name)
+        verified_terminfo = pathlib.Path(temporary).resolve() / "terminfo"
+        shutil.copytree(terminfo, verified_terminfo, symlinks=True)
+        context.verify_copied_tree(prefix.lstrip("/") + "/share/terminfo", verified_terminfo)
+        report["excluded_terminfo_aliases"] = bundle_terminfo(
+            verified_terminfo, package / "share/terminfo"
+        )
         for binary in binaries:
             launcher = package / binary.name
             launcher.write_text(
