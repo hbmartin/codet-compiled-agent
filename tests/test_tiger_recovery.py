@@ -136,7 +136,7 @@ class PinnedPackaging(DistributionFixture):
             self.package()
         import tarfile
         with tarfile.open(self.archive) as archive:
-            self.assertEqual(archive.extractfile('codet-tiger/share/terminfo/d/dumb').read(),b'terminal',
+            self.assertEqual(archive.extractfile('codet-tiger/share/terminfo/64/dumb').read(),b'terminal',
                              'Transient live prefix selected a different terminfo tree')
             self.assertEqual(archive.extractfile('codet-tiger/sysroot-manifest.json').read(),original)
 

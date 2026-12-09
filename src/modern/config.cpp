@@ -308,7 +308,7 @@ std::string default_model(const Config &c, const std::string &provider) {
   return provider == "anthropic" ? "claude-sonnet-5-5"
          : provider == "google"  ? "gemini-3.8-flash"
          : provider == "ollama"  ? "qwen3-coder"
-         : provider == "codex"   ? "gpt-5.5"
+         : provider == "codex"   ? "gpt-6.2-sol"
                                  : "gpt-6.1-sol";
 }
 Selection resolve_selection(const Config &c, const std::optional<Selection> &saved) {

@@ -113,6 +113,11 @@ class DistributionFixture(unittest.TestCase):
             "s/screen-256color",
         ]:
             self.write("build/tiger-sysroot/opt/tigr/share/terminfo/" + name, "terminal")
+        terminfo = self.root / "build/tiger-sysroot/opt/tigr/share/terminfo"
+        (terminfo / "x/xterm-color").write_bytes(b"color capabilities")
+        (terminfo / "s/screen-fixture").symlink_to("../x/xterm-color")
+        (terminfo / "x/xterm-broken").symlink_to("xterm-missing")
+        self.write("build/tiger-sysroot/opt/tigr/share/terminfo/72/rxvt", "hex entry")
 
         def git(argv, **kwargs):
             if "rev-parse" in argv:
@@ -190,6 +195,26 @@ class DistributionFixture(unittest.TestCase):
 
 
 class PortablePackaging(DistributionFixture):
+    def test_archive_uses_tiger_terminfo_buckets_and_resolves_aliases(self):
+        self.write("build/tiger-sysroot/opt/tigr/share/terminfo/x/.DS_Store", "Finder metadata")
+        self.package()
+        with tarfile.open(self.archive) as archive:
+            root = "codet-tiger/share/terminfo/"
+            for path, expected in (
+                ("78/xterm-color", b"color capabilities"),
+                ("73/screen-fixture", b"color capabilities"),
+                ("72/rxvt", b"hex entry"),
+            ):
+                with self.subTest(path=path):
+                    member = archive.getmember(root + path)
+                    self.assertTrue(member.isfile())
+                    self.assertEqual(archive.extractfile(member).read(), expected)
+            self.assertNotIn(root + "x/xterm-color", archive.getnames())
+            self.assertNotIn(root + "78/xterm-broken", archive.getnames())
+            self.assertNotIn(root + "2e/.DS_Store", archive.getnames())
+            report = json.load(archive.extractfile("codet-tiger/portable-verification.json"))
+            self.assertEqual(report["excluded_terminfo_aliases"], ["x/xterm-broken"])
+
     def test_both_variants_use_complete_frozen_notices_and_sources(self):
         extra = self.write("extra/runtime.txt", "additional notice")
         self.package("--extra-license", str(extra))
