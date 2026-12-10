@@ -193,6 +193,45 @@ TEST_F(Prompts, ModesQuestionsAndProjectInstructionsRemainAccurate) {
   EXPECT_THAT(assemble_prompt(config, headless.schemas(facts), facts, ""),
               HasSubstr("cannot prompt for approval"));
 }
+TEST_F(Prompts, Gpt62SolQuestionGuidanceMatchesInteractiveTools) {
+  config.model = "gpt-6.2-sol";
+  const auto *entry = model_prompt(config.model);
+  ASSERT_NE(entry, nullptr);
+  ASSERT_NE(entry->instructions, nullptr);
+  EXPECT_THAT(entry->instructions, HasSubstr("Use `request_user_input_async`"));
+  EXPECT_THAT(entry->instructions, HasSubstr("Use `send_message_to_user_async`"));
+  EXPECT_THAT(entry->instructions, Not(HasSubstr("Use request_user_input when")));
+  auto channel = std::make_shared<Interaction>();
+  auto interactive = tools(
+      channel, [](const std::string &, const std::vector<std::string> &) { return "answer"; });
+  for (const auto *mode : {"default", "accept-edits", "plan"}) {
+    SCOPED_TRACE(mode);
+    config.permission_mode = mode;
+    const bool plan = config.permission_mode == "plan";
+    const auto text = prompt(interactive);
+    const auto schemas = interactive.schemas();
+    EXPECT_EQ(has(schemas, "request_user_input"), plan);
+    EXPECT_TRUE(has(schemas, "request_user_input_async"));
+    EXPECT_TRUE(has(schemas, "send_message_to_user_async"));
+    EXPECT_THAT(text, HasSubstr("request_user_input_async returns immediately"));
+    if (plan) {
+      EXPECT_THAT(text, HasSubstr("Use request_user_input for Plan-mode choices"));
+    } else {
+      EXPECT_THAT(text, Not(HasSubstr("Use request_user_input for Plan-mode choices")));
+      EXPECT_THAT(text,
+                  HasSubstr("Use the `request_user_input_async` tool only when it is listed"));
+      EXPECT_THAT(
+          text, HasSubstr("Never use the `request_user_input_async` tool for permission requests"));
+    }
+  }
+  config.permission_mode = "default";
+  auto headless = tools();
+  const auto schemas = headless.schemas();
+  EXPECT_FALSE(has(schemas, "request_user_input"));
+  EXPECT_FALSE(has(schemas, "request_user_input_async"));
+  EXPECT_FALSE(has(schemas, "send_message_to_user_async"));
+  EXPECT_THAT(prompt(headless), HasSubstr("No interactive question tool is available"));
+}
 TEST_F(Prompts, RefreshesRuntimeFactsWithoutReloadingProjectDocuments) {
   files.native.atomic_write(config.cwd / "AGENTS.md", "one document load");
   auto t = tools();

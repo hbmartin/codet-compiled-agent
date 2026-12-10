@@ -72,6 +72,18 @@ class PromptBundle(unittest.TestCase):
             replayed = replayed.replace(edit["before"], edit["after"])
         self.assertEqual(replayed, adapted)
 
+    def test_older_default_templates_readapt_to_the_bundled_bytes(self):
+        bundle = ROOT / "prompts"
+        manifest = json.loads((bundle / "manifest.json").read_bytes())
+        for key in (manifest["bundled"]["default"], manifest["models"]["gpt-6.1-sol"]["default"]):
+            committed = (bundle / "assets" / (key + ".md")).read_bytes()
+            for origin in manifest["assets"][key]["origins"]:
+                upstream = bundle / "upstream" / (origin["upstream_sha256"] + ".md")
+                adapted, _ = importer.adapt(upstream.read_text(encoding="utf-8"), "mode")
+                with self.subTest(upstream=upstream.name):
+                    self.assertEqual(adapted.encode("utf-8"), committed)
+                    self.assertIn("for permission requests", adapted)
+
     def test_offline_catalog_records_only_selection_metadata(self):
         manifest = json.loads((ROOT / "prompts/manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(set(manifest["catalog"]), set(manifest["models"]))
@@ -117,6 +129,31 @@ class PromptBundle(unittest.TestCase):
             asset = manifest["assets"][manifest["bundled"][key]]
             self.assertTrue(all(not o["edits"] for o in asset["origins"]))
 
+    def test_bundled_gpt_62_capture_matches_its_source_and_adapted_assets(self):
+        bundle = ROOT / "prompts"
+        manifest = json.loads((bundle / "manifest.json").read_bytes())
+        slug = "gpt-6.2-sol"
+        source = f"model-captures/{slug}.json"
+        data = (bundle / source).read_bytes()
+        self.assertEqual(hashlib.sha256(data).hexdigest(), manifest["sources"][source])
+        model, = json.loads(data)["models"]
+        self.assertEqual(model["slug"], slug)
+        self.assertEqual(manifest["catalog"][slug], {
+            "default_effort": model["default_reasoning_level"],
+            "efforts": [level["effort"] for level in model["supported_reasoning_levels"]],
+        })
+        messages = model["model_messages"]
+        for field, family, raw, pointer in (
+            ("instructions", "instructions", messages["instructions_template"], "instructions_template"),
+            ("default", "mode", messages["collaboration_modes"]["default"], "collaboration_modes/default"),
+        ):
+            with self.subTest(field=field):
+                adapted, _ = importer.adapt(raw, family)
+                key = manifest["models"][slug][field]
+                self.assertEqual(importer.digest(adapted), key)
+                origin = next(o for o in manifest["assets"][key]["origins"] if o["upstream_sha256"] == importer.digest(raw))
+                self.assertIn(f"{source}#/models/0/model_messages/{pointer}", origin["sources"])
+
     def test_import_preserves_null_empty_and_records_full_source_hash(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -143,19 +180,94 @@ class PromptBundle(unittest.TestCase):
             importer.import_bundle(catalog, supporting, modes, output)
             self.assertEqual(before, {str(p.relative_to(output)): p.read_bytes() for p in output.rglob("*") if p.is_file()})
             additional = root / "addition.json"
-            additional.write_text(json.dumps({"models": [{
+            captured = {
                 "slug": "added",
                 "default_reasoning_level": "low",
-                "supported_reasoning_levels": [{"effort": "low"}],
-                "model_messages": {"instructions_template": "You are Codex, added fixture."},
-            }]}), encoding="utf-8")
+                "supported_reasoning_levels": [{"effort": "low", "description": "Not a selection field"}],
+                "model_messages": {"instructions_template": "You are Codex, fixture.\nAdded instructions.\n",
+                                   "collaboration_modes": {"default": "", "unused": "Discard this"}},
+                "unused": "Discard this too",
+            }
+            additional.write_text(json.dumps({"models": [captured]}), encoding="utf-8")
             importer.import_bundle(additional, None, None, output, append_model=True)
             updated = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(updated["bundled"], manifest["bundled"])
             self.assertEqual({key: updated["models"][key] for key in manifest["models"]},
                              manifest["models"])
             self.assertEqual(updated["catalog"]["added"], {"default_effort": "low", "efforts": ["low"]})
-            self.assertEqual(updated["sources"]["model-captures/added.json"],
-                             hashlib.sha256(additional.read_bytes()).hexdigest())
+            saved_source = "model-captures/added.json"
+            saved = output / saved_source
+            saved_data = saved.read_bytes()
+            saved_hash = hashlib.sha256(saved_data).hexdigest()
+            self.assertEqual(updated["sources"][saved_source], saved_hash)
+            self.assertNotIn(b"unused", saved_data)
+            self.assertNotIn(b"description", saved_data)
+            self.assertEqual(updated["models"]["added"]["default"], importer.digest(""))
+            self.assertIsNone(updated["models"]["added"]["plan"])
             with self.assertRaisesRegex(ValueError, "already bundled"):
                 importer.import_bundle(additional, None, None, output, append_model=True)
+
+            def refresh():
+                importer.import_bundle(catalog, supporting, modes, output)
+                return json.loads((output / "manifest.json").read_bytes())
+
+            def output_files():
+                return {p.relative_to(output): p.read_bytes() for p in output.rglob("*") if p.is_file()}
+
+            refreshed = refresh()
+            self.assertEqual(refreshed["catalog"]["added"], updated["catalog"]["added"])
+            self.assertEqual(refreshed["models"]["added"], updated["models"]["added"])
+            self.assertEqual(refreshed["sources"][saved_source], saved_hash)
+            instructions = refreshed["models"]["added"]["instructions"]
+            upstream = importer.digest(captured["model_messages"]["instructions_template"])
+            for directory, key in (("upstream", upstream), ("assets", instructions)):
+                self.assertTrue((output / directory / (key + ".md")).is_file())
+            expected_files = output_files()
+            refresh()
+            self.assertEqual(output_files(), expected_files)
+
+            primary_bytes = catalog.read_bytes()
+            primary = json.loads(primary_bytes)
+            primary["models"].append({
+                "slug": "added", "default_reasoning_level": "high",
+                "supported_reasoning_levels": [{"effort": "high"}],
+                "model_messages": {"instructions_template": "You are Codex, fixture.\nPrimary instructions.\n"},
+            })
+            catalog.write_text(json.dumps(primary), encoding="utf-8")
+            preferred = refresh()
+            self.assertEqual(preferred["catalog"]["added"], {"default_effort": "high", "efforts": ["high"]})
+            preferred_instructions = preferred["models"]["added"]["instructions"]
+            self.assertEqual(preferred["assets"][preferred_instructions]["origins"][0]["sources"],
+                             ["models-manager/models.json#/models/3/model_messages/instructions_template"])
+            self.assertEqual(saved.read_bytes(), saved_data)
+            self.assertFalse((output / "assets" / (instructions + ".md")).exists())
+            self.assertFalse((output / "upstream" / (upstream + ".md")).exists())
+            catalog.write_bytes(primary_bytes)
+            refresh()
+            self.assertEqual(output_files(), expected_files)
+
+            for data, error in (
+                (None, "Missing model capture .*added.json"),
+                (b"invalid json", "Invalid model capture .*added.json"),
+                (b'{"models":[{"slug":"different"}]}', "filename must match slug different"),
+                (b'{"models":[{"slug":"added","model_messages":{"instructions_template":42}}]}',
+                 "Expected a string or null for instructions_template"),
+            ):
+                with self.subTest(error=error):
+                    if data is None:
+                        saved.unlink()
+                    else:
+                        saved.write_bytes(data)
+                    before_failure = output_files()
+                    with self.assertRaisesRegex(ValueError, error):
+                        refresh()
+                    self.assertEqual(output_files(), before_failure)
+
+            saved.unlink()
+            catalog.write_text(json.dumps(primary), encoding="utf-8")
+            self.assertEqual(refresh()["sources"][saved_source], saved_hash)
+            catalog.write_bytes(primary_bytes)
+            before_failure = output_files()
+            with self.assertRaisesRegex(ValueError, "Missing model capture .*added.json"):
+                refresh()
+            self.assertEqual(output_files(), before_failure)

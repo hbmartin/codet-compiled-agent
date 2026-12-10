@@ -1111,8 +1111,8 @@
         }
       ]
     },
-    "2506fdaf9987377160ff2dcb676fef797c69e81afec454156ee3dd429113686d": {
-      "adapted_sha256": "2506fdaf9987377160ff2dcb676fef797c69e81afec454156ee3dd429113686d",
+    "2c6465a53b5cc8d774fc1ea50f3300be82ec6caf7631a47bd7d28504476eca2b": {
+      "adapted_sha256": "2c6465a53b5cc8d774fc1ea50f3300be82ec6caf7631a47bd7d28504476eca2b",
       "origins": [
         {
           "upstream_sha256": "fe5b2de478b7122e403f936d5994a8bb08e104281c9604ac5cd3391f4886cea5",
@@ -1133,12 +1133,6 @@
               "reason": "Unavailable connector and plugin workflows",
               "before": "# Plugins and Apps\n\nPlugins are bundles of skills, tools, or both. They can provide tools via the apps (connectors) or MCP servers packaged with them.\n\nFilter `ALL_TOOLS` by name or description to find relevant tools. Skills provided by plugins are prefixed with `plugin_name:` in the skills list.\n\nDo not additionally call `list_mcp_resources` or `list_mcp_resource_templates` for apps.\n\n## Decision Boundary\n\nDiscover and use relevant tools proactively when they may help carry out the requested task. For example, connected sources may supply missing context or reveal user-specific or organization-specific meanings of otherwise familiar terms. Consult those sources before asking the user for information they may already contain.\n\nWhen a plugin is available for a service and its tools are sufficient for completing the task, prefer that over accessing the service via browser or computer use, including when viewing links supported by the plugin. If the plugin doesn't have the required capabilities, say so briefly and continue with the best fallback. If the user has an explicit preference, defer to that instead.\n\nA user can also tag a plugin using `[@plugin-name](plugin://{{plugin_id}})` or an app using `[$app-name](app://{{connector_id}})`. When the user tags or requests a plugin or app, prefer its relevant capabilities for that turn.",
               "after": "",
-              "count": 1
-            },
-            {
-              "reason": "Codet terminal questions",
-              "before": "For user-facing questions, you can use the `functions.send_message_to_user_async` or `functions.request_user_input_async` tool, depending on which is available. When using request_user_input_async, you can ask multiple questions in a single tool call. Be mindful of the user's cognitive load and prefer multiple-choice questions. If you need multiple freeform questions, bundle the most critical ones into a single freeform question using Markdown lists for easier viewing. For multiple-choice questions, make sure each option is succinct and easy to read. Continue useful work that does not depend on the answer while waiting. For optional clarification, give the user a reasonable opportunity to reply - for example, 30 seconds for a simple multi-choice question and longer for complex and bundled questions — before proceeding with a stated assumption. If an answer or approval is required, keep the question pending and do not proceed with dependent work until it arrives. Elapsed time is not an answer or approval.",
-              "after": "Use request_user_input when the active terminal supports it. Keep questions concise and continue independent work while waiting.",
               "count": 1
             },
             {
@@ -1169,6 +1163,18 @@
               "reason": "Preserve relative supporting-resource resolution",
               "before": " For orchestrator skills, pass the exact referenced resource identifier with the same authority and package to `skills.read`; do not treat `skill://` identifiers as filesystem paths.",
               "after": " Non-filesystem references cannot be read by Codet; do not treat skill:// identifiers as filesystem paths.",
+              "count": 1
+            },
+            {
+              "reason": "Direct tool name",
+              "before": "`functions.request_user_input_async`",
+              "after": "`request_user_input_async`",
+              "count": 1
+            },
+            {
+              "reason": "Distinguish asynchronous questions from status messages",
+              "before": "For user-facing questions, you can use the `functions.send_message_to_user_async` or `request_user_input_async` tool, depending on which is available.",
+              "after": "Use `request_user_input_async` for questions during ongoing work when it is listed. Use `send_message_to_user_async` when it is listed and a message needs the user's attention.",
               "count": 1
             },
             {
@@ -1232,16 +1238,40 @@
         }
       ]
     },
-    "07877d2d72ec0b96711201c7dbb1c46fedc8d0e2c5dfda164f22b67f344482fa": {
-      "adapted_sha256": "07877d2d72ec0b96711201c7dbb1c46fedc8d0e2c5dfda164f22b67f344482fa",
+    "da633cb6700e373faca38c7a9f159c4f8e15f6c265fc201b6c2604399b055e9d": {
+      "adapted_sha256": "da633cb6700e373faca38c7a9f159c4f8e15f6c265fc201b6c2604399b055e9d",
       "origins": [
         {
           "upstream_sha256": "fe48388213363ce4658ab312cf36b2d32bac04b4fb285124dc694553910751d0",
           "edits": [
             {
-              "reason": "Codet Default mode and terminal question availability",
-              "before": "# Collaboration Mode: Default\n\nYou are now in Default mode. Any previous instructions for other modes (e.g. Plan mode) are no longer active.\n\nYour active mode changes only when new developer instructions with a different `<collaboration_mode>...</collaboration_mode>` change it; user requests or tool descriptions do not change mode by themselves. Known mode names are Default and Plan.\n\n## request_user_input availability\n\nUse the `request_user_input` tool only when it is listed in the available tools for this turn.\n\nIn Default mode, strongly prefer making reasonable assumptions and executing the user's request rather than stopping to ask questions.\n\nUse the `request_user_input` tool only for optional questions where the answer would materially improve the quality of the work.\n\nIf `request_user_input` returns no answers, continue with best judgment instead of asking again or treating the turn as blocked.\n\nNever use the `request_user_input` tool for permission requests or permission-related escalations.\n",
-              "after": "# Collaboration Mode: Default\n\nUse the current Codet permission mode. Make reasonable assumptions for routine decisions and ask concise questions when essential information is missing.\n",
+              "reason": "Default mode question heading",
+              "before": "## request_user_input availability",
+              "after": "## Asynchronous questions",
+              "count": 1
+            },
+            {
+              "reason": "Default mode offers asynchronous questions",
+              "before": "Use the `request_user_input` tool only",
+              "after": "Use the `request_user_input_async` tool only",
+              "count": 2
+            },
+            {
+              "reason": "Asynchronous replies arrive separately",
+              "before": "If `request_user_input` returns no answers, continue with best judgment instead of asking again or treating the turn as blocked.",
+              "after": "If an optional answer does not arrive, continue with best judgment. Wait for required answers before dependent work.",
+              "count": 1
+            },
+            {
+              "reason": "Retain the application approval boundary",
+              "before": "Never use the `request_user_input` tool for permission requests",
+              "after": "Never use the `request_user_input_async` tool for permission requests",
+              "count": 1
+            },
+            {
+              "reason": "Codet mode selection",
+              "before": "Your active mode changes only when new developer instructions with a different `<collaboration_mode>...</collaboration_mode>` change it; user requests or tool descriptions do not change mode by themselves. Known mode names are Default and Plan.",
+              "after": "The mode is selected by Codet's permission_mode setting. Only a runtime mode change changes it; user requests do not.",
               "count": 1
             }
           ],
@@ -1331,8 +1361,8 @@
       "approval_never": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     "gpt-6.2-sol": {
-      "instructions": "2506fdaf9987377160ff2dcb676fef797c69e81afec454156ee3dd429113686d",
-      "default": "07877d2d72ec0b96711201c7dbb1c46fedc8d0e2c5dfda164f22b67f344482fa",
+      "instructions": "2c6465a53b5cc8d774fc1ea50f3300be82ec6caf7631a47bd7d28504476eca2b",
+      "default": "da633cb6700e373faca38c7a9f159c4f8e15f6c265fc201b6c2604399b055e9d",
       "plan": null,
       "approval_on_request": null,
       "approval_never": null

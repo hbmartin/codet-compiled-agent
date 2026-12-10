@@ -25,7 +25,14 @@ python3 scripts/import-prompts.py \
 To add one model to an existing bundle, supply a capture with one record in its
 `models` array and run `python3 scripts/import-prompts.py --append-model --catalog CAPTURE.json`.
 Include the slug, reasoning effort metadata, and model messages in the capture.
-The importer records the capture hash alongside the existing source hashes.
+The importer saves those fields in `prompts/model-captures/<slug>.json` and records the saved
+file's hash. With `--output`, the capture is saved under that output directory instead.
+Commit the capture with its generated assets and manifest.
+
+Full imports reload the saved captures. If the primary catalog supplies a slug, its record
+is used and the saved capture stays available for a later refresh. If a previous append
+predates saved captures and the primary catalog lacks its slug, restore a single-model JSON
+capture under `model-captures/<slug>.json` in the output directory before refreshing.
 
 `prompts/upstream` retains deduplicated original UTF-8 text. `prompts/assets` contains adapted
 text. The manifest records full source hashes, JSON pointers, original/adapted content hashes,

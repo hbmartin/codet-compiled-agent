@@ -4,18 +4,31 @@ import argparse
 import hashlib
 import json
 import re
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+MODEL_SLUG = r"[a-zA-Z0-9._-]+"
+CAPTURE_SOURCE = re.compile(rf"model-captures/({MODEL_SLUG})\.json")
+MODE_NAMES = ("default", "plan")
+APPROVAL_POLICIES = ("on_request", "never")
+GPT_62_SOL_DEFAULT = "fe48388213363ce4658ab312cf36b2d32bac04b4fb285124dc694553910751d0"
 
 
 def write_utf8(path, text):
-    with path.open("w", encoding="utf-8", newline="\n") as output:
-        output.write(text)
+    with tempfile.TemporaryDirectory(prefix=".import-", dir=path.parent) as directory:
+        staged = Path(directory) / path.name
+        with staged.open("w", encoding="utf-8", newline="\n") as output:
+            output.write(text)
+        staged.replace(path)
 
 
 def digest(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def json_text(value):
+    return json.dumps(value, indent=2, ensure_ascii=False) + "\n"
 
 
 def adapt(text, family):
@@ -39,10 +52,6 @@ def adapt(text, family):
         plugins = re.search(r"^# Plugins and Apps\n.*?(?=^# [^\n]+|\Z)", text, re.M | re.S)
         if plugins:
             replace(plugins.group(), "", "Unavailable connector and plugin workflows")
-        for paragraph in re.findall(r"^For user-facing questions, you can use the .*?$", text, re.M):
-            replace(paragraph, "Use request_user_input when the active terminal supports it. "
-                    "Keep questions concise and continue independent work while waiting.",
-                    "Codet terminal questions")
         for heading in ("# Apps (Connectors)", "# Plugins", "### Visualizations"):
             pattern = re.escape(heading) + r"\n.*?(?=\n#{1," + str(len(heading.split()[0])) + r"} |\Z)"
             for match in list(re.finditer(pattern, text, re.S)):
@@ -79,6 +88,11 @@ def adapt(text, family):
                 " Non-filesystem skill readers are unavailable; do not invent a local path.",
                 "Retain preference for provided scripts")
         replace("`functions.request_user_input_async`", "`request_user_input_async`", "Direct tool name")
+        replace("For user-facing questions, you can use the `functions.send_message_to_user_async` or "
+                "`request_user_input_async` tool, depending on which is available.",
+                "Use `request_user_input_async` for questions during ongoing work when it is listed. "
+                "Use `send_message_to_user_async` when it is listed and a message needs the user's attention.",
+                "Distinguish asynchronous questions from status messages")
         replace("`functions.send_user_message_async` or `request_user_input_async` tool (depending on which is available)",
                 "`request_user_input_async` tool when available", "Direct asynchronous question tool")
         # Remove only guardian-specific clauses; retain ordinary permission explanations.
@@ -106,11 +120,19 @@ def adapt(text, family):
                               ("but you will still see all prior user requests", "but earlier user requests may be represented in the summary")):
             replace(before, after, "Terminal communication and compaction capabilities")
     if family == "mode":
-        if text.startswith("# Collaboration Mode: Default\n") and "## request_user_input availability" in text:
-            replace(text, "# Collaboration Mode: Default\n\n"
-                    "Use the current Codet permission mode. Make reasonable assumptions for routine "
-                    "decisions and ask concise questions when essential information is missing.\n",
-                    "Codet Default mode and terminal question availability")
+        if digest(text) == GPT_62_SOL_DEFAULT:
+            replace("## request_user_input availability", "## Asynchronous questions",
+                    "Default mode question heading")
+            replace("Use the `request_user_input` tool only", "Use the `request_user_input_async` tool only",
+                    "Default mode offers asynchronous questions")
+            replace("If `request_user_input` returns no answers, continue with best judgment instead "
+                    "of asking again or treating the turn as blocked.",
+                    "If an optional answer does not arrive, continue with best judgment. "
+                    "Wait for required answers before dependent work.",
+                    "Asynchronous replies arrive separately")
+            replace("Never use the `request_user_input` tool for permission requests",
+                    "Never use the `request_user_input_async` tool for permission requests",
+                    "Retain the application approval boundary")
         for line in list(text.splitlines()):
             if "active mode changes only" in line:
                 replace(line, "The mode is selected by Codet's permission_mode setting. Only a "
@@ -138,24 +160,103 @@ def adapt(text, family):
     return text, edits
 
 
+def model_slug(model):
+    slug = model.get("slug") if isinstance(model, dict) else None
+    if not isinstance(slug, str) or not re.fullmatch(MODEL_SLUG, slug):
+        raise ValueError("Invalid model slug")
+    return slug
+
+
+def capture_prompt_fields(section, names):
+    if section is None:
+        return dict.fromkeys(names)
+    if not isinstance(section, dict):
+        raise ValueError("Expected an object for prompt fields")
+    values = {name: section.get(name) for name in names}
+    for name, value in values.items():
+        if value is not None:
+            if not isinstance(value, str):
+                raise ValueError(f"Expected a string or null for {name}")
+            value.encode("utf-8")
+    return values
+
+
+def capture_model(data, path):
+    try:
+        models = json.loads(data)["models"]
+        if not isinstance(models, list) or len(models) != 1:
+            raise ValueError("Expected exactly one model")
+        model = models[0]
+        slug = model_slug(model)
+        default = model.get("default_reasoning_level")
+        levels = model.get("supported_reasoning_levels", [])
+        if not isinstance(levels, list):
+            raise ValueError("Expected a list of reasoning efforts")
+        efforts = [level["effort"] for level in levels]
+        if any(not isinstance(effort, str) or not effort for effort in efforts):
+            raise ValueError("Expected non-empty reasoning effort strings")
+        if default is not None and (not isinstance(default, str) or (default and default not in efforts)):
+            raise ValueError("Default reasoning effort must be one of the supported efforts")
+        for effort in efforts:
+            effort.encode("utf-8")
+        messages = model.get("model_messages")
+        if messages is None:
+            messages = {}
+        return dict(slug=slug, default_reasoning_level=default,
+                    supported_reasoning_levels=[dict(effort=effort) for effort in efforts],
+                    model_messages={
+                        **capture_prompt_fields(messages, ("instructions_template",)),
+                        "collaboration_modes": capture_prompt_fields(messages.get("collaboration_modes"), MODE_NAMES),
+                        "approvals": capture_prompt_fields(messages.get("approvals"), APPROVAL_POLICIES),
+                    })
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError(f"Invalid model capture {path}: {error}") from error
+
+
+def saved_captures(destination, primary_slugs, prior_sources):
+    captures = {}
+    for path in sorted((destination / "model-captures").glob("*.json")):
+        source = path.relative_to(destination).as_posix()
+        data = path.read_bytes()
+        model = capture_model(data, path)
+        slug = model["slug"]
+        if path.stem != slug:
+            raise ValueError(f"Invalid model capture {path}: filename must match slug {slug}")
+        captures[source] = (hashlib.sha256(data).hexdigest(), [] if slug in primary_slugs else [model])
+    for source in sorted(prior_sources.keys() - captures.keys()):
+        match = CAPTURE_SOURCE.fullmatch(source)
+        if not match:
+            continue
+        if match[1] not in primary_slugs:
+            raise ValueError(f"Missing model capture {destination / source}; restore it before refreshing the catalog")
+        captures[source] = (prior_sources[source], [])
+    return captures
+
+
 def import_bundle(catalog, supporting, modes, destination, *, append_model=False):
     catalog_bytes = catalog.read_bytes()
-    models = json.loads(catalog_bytes)["models"]
     manifest_path = destination / "manifest.json"
-    catalog_source = "models-manager/models.json"
+    previous = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else None
+    files = {}
     if append_model:
-        if len(models) != 1:
-            raise ValueError("Append requires a capture containing exactly one model")
-        slug = models[0]["slug"]
-        if not re.fullmatch(r"[a-zA-Z0-9._-]+", slug):
-            raise ValueError("Invalid model slug")
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        model = capture_model(catalog_bytes, catalog)
+        slug = model["slug"]
+        if previous is None:
+            raise ValueError(f"Append requires an existing manifest at {manifest_path}")
+        manifest = previous
         if slug in manifest["models"] or slug in manifest["catalog"]:
             raise ValueError("Model is already bundled: " + slug)
-        catalog_source = f"model-captures/{slug}.json"
+        source = f"model-captures/{slug}.json"
+        capture = json_text({"models": [model]})
+        catalogs = {source: (digest(capture), [model])}
+        files[destination / source] = capture
     else:
+        models = json.loads(catalog_bytes)["models"]
+        primary_slugs = {model_slug(model) for model in models}
+        prior_sources = previous["sources"] if previous else {}
+        catalogs = {"models-manager/models.json": (hashlib.sha256(catalog_bytes).hexdigest(), models),
+                    **saved_captures(destination, primary_slugs, prior_sources)}
         manifest = dict(version=1, sources={}, assets={}, models={}, bundled={}, catalog={})
-    manifest["sources"][catalog_source] = hashlib.sha256(catalog_bytes).hexdigest()
 
     def asset(text, family, source):
         if text is None:
@@ -164,9 +265,7 @@ def import_bundle(catalog, supporting, modes, destination, *, append_model=False
         adapted, edits = adapt(text, family)
         key = digest(adapted)
         for sub, name, content in (("upstream", original, text), ("assets", key, adapted)):
-            target = destination / sub / (name + ".md")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            write_utf8(target, content)
+            files[destination / sub / (name + ".md")] = content
         entry = manifest["assets"].setdefault(key, dict(adapted_sha256=key, origins=[]))
         origin = next((o for o in entry["origins"] if o["upstream_sha256"] == original), None)
         if origin is None:
@@ -175,36 +274,45 @@ def import_bundle(catalog, supporting, modes, destination, *, append_model=False
         origin["sources"].append(source)
         return key
 
-    for index, model in enumerate(models):
+    def add_model(model, source):
         slug = model["slug"]
-        if not re.fullmatch(r"[a-zA-Z0-9._-]+", slug):
-            raise ValueError("Invalid model slug")
         messages = model.get("model_messages") or {}
         collaboration = messages.get("collaboration_modes") or {}
-        source = f"{catalog_source}#/models/{index}/model_messages"
+        approvals = messages.get("approvals") or {}
         manifest["catalog"][slug] = {
             "default_effort": model.get("default_reasoning_level") or "",
             "efforts": [entry["effort"] for entry in model.get("supported_reasoning_levels", [])]}
         manifest["models"][slug] = {
             "instructions": asset(messages.get("instructions_template"), "instructions", source + "/instructions_template"),
-            **{mode: asset(collaboration.get(mode), "mode", f"{source}/collaboration_modes/{mode}") for mode in ("default", "plan")},
-            **{f"approval_{policy}": asset((messages.get("approvals") or {}).get(policy), "approval", f"{source}/approvals/{policy}") for policy in ("on_request", "never")}}
+            **{mode: asset(collaboration.get(mode), "mode", f"{source}/collaboration_modes/{mode}") for mode in MODE_NAMES},
+            **{f"approval_{policy}": asset(approvals.get(policy), "approval", f"{source}/approvals/{policy}")
+               for policy in APPROVAL_POLICIES}}
+
+    for source, (source_hash, models) in catalogs.items():
+        manifest["sources"][source] = source_hash
+        for index, model in enumerate(models):
+            add_model(model, f"{source}#/models/{index}/model_messages")
+
+    if not append_model:
+        supporting_files = {
+            "compact": (supporting, "templates/compact/prompt.md", "compact"),
+            "summary_prefix": (supporting, "templates/compact/summary_prefix.md", "summary_prefix"),
+            **{mode: (modes, f"templates/{mode}.md", "mode") for mode in MODE_NAMES},
+            **{f"approval_{policy}": (supporting, f"templates/permissions/approval_policy/{policy}.md", "approval")
+               for policy in APPROVAL_POLICIES},
+        }
+        for name, (root, relative, family) in supporting_files.items():
+            path = root / relative
+            source = ("collaboration-mode-templates/" if family == "mode" else "prompts/") + relative
+            manifest["sources"][source] = hashlib.sha256(path.read_bytes()).hexdigest()
+            manifest["bundled"][name] = asset(path.read_text(encoding="utf-8"), family, source)
+
+    files[manifest_path] = json_text(manifest)
+    for path, content in files.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_utf8(path, content)
     if append_model:
-        write_utf8(manifest_path, json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
         return
-    sources = {"compact": supporting / "templates/compact/prompt.md",
-               "summary_prefix": supporting / "templates/compact/summary_prefix.md",
-               "default": modes / "templates/default.md", "plan": modes / "templates/plan.md",
-               "approval_on_request": supporting / "templates/permissions/approval_policy/on_request.md",
-               "approval_never": supporting / "templates/permissions/approval_policy/never.md"}
-    for name, path in sources.items():
-        source = ("collaboration-mode-templates/" + str(path.relative_to(modes))
-                  if name in ("default", "plan") else "prompts/" + str(path.relative_to(supporting)))
-        manifest["sources"][source] = hashlib.sha256(path.read_bytes()).hexdigest()
-        family = "mode" if name in ("default", "plan") else "approval" if name.startswith("approval_") else name
-        manifest["bundled"][name] = asset(path.read_text(encoding="utf-8"), family, source)
-    destination.mkdir(parents=True, exist_ok=True)
-    write_utf8(manifest_path, json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
     retained = {"assets": set(manifest["assets"]), "upstream": {
         o["upstream_sha256"] for a in manifest["assets"].values() for o in a["origins"]}}
     for directory, keys in retained.items():
