@@ -7,7 +7,8 @@
     "collaboration-mode-templates/templates/default.md": "1042cc643eb0147ca1039b19287c7462ceb297502f7f310d9664ac323a12feca",
     "collaboration-mode-templates/templates/plan.md": "d6d46c2d460a9d91ada2167605a8dfc56efde6b2ab61e101444c736c6fd6960a",
     "prompts/templates/permissions/approval_policy/on_request.md": "85541a9738741407642b3c39bbe3781fbf8bb42f628d50e562c87738ab192b3a",
-    "prompts/templates/permissions/approval_policy/never.md": "41c7931bac2391a24046362bd07615d5a3e73dca4672b911516fac99646be8c4"
+    "prompts/templates/permissions/approval_policy/never.md": "41c7931bac2391a24046362bd07615d5a3e73dca4672b911516fac99646be8c4",
+    "model-captures/gpt-6.2-sol.json": "7d0272ea7d2a3cb5f0ab8fef02c2e3142fb087177b67541a09ba77a4e1d18258"
   },
   "assets": {
     "7e62f4177edcca2c1b30e6e51069bbf25d924adff4d50cc89589f97871bea739": {
@@ -1109,6 +1110,146 @@
           ]
         }
       ]
+    },
+    "2506fdaf9987377160ff2dcb676fef797c69e81afec454156ee3dd429113686d": {
+      "adapted_sha256": "2506fdaf9987377160ff2dcb676fef797c69e81afec454156ee3dd429113686d",
+      "origins": [
+        {
+          "upstream_sha256": "fe5b2de478b7122e403f936d5994a8bb08e104281c9604ac5cd3391f4886cea5",
+          "edits": [
+            {
+              "reason": "Codet identity without a model-family claim",
+              "before": "You are Codex, an agent based on GPT-6. You and the user share a workspace, and your job is to collaborate with them until their intended goal is completely achieved.",
+              "after": "You are Codet, a terminal coding assistant. You and the user share one workspace, and your job is to collaborate with them until their intended goal is completely handled.",
+              "count": 1
+            },
+            {
+              "reason": "Codet identity",
+              "before": "As Codex,",
+              "after": "As Codet,",
+              "count": 1
+            },
+            {
+              "reason": "Unavailable connector and plugin workflows",
+              "before": "# Plugins and Apps\n\nPlugins are bundles of skills, tools, or both. They can provide tools via the apps (connectors) or MCP servers packaged with them.\n\nFilter `ALL_TOOLS` by name or description to find relevant tools. Skills provided by plugins are prefixed with `plugin_name:` in the skills list.\n\nDo not additionally call `list_mcp_resources` or `list_mcp_resource_templates` for apps.\n\n## Decision Boundary\n\nDiscover and use relevant tools proactively when they may help carry out the requested task. For example, connected sources may supply missing context or reveal user-specific or organization-specific meanings of otherwise familiar terms. Consult those sources before asking the user for information they may already contain.\n\nWhen a plugin is available for a service and its tools are sufficient for completing the task, prefer that over accessing the service via browser or computer use, including when viewing links supported by the plugin. If the plugin doesn't have the required capabilities, say so briefly and continue with the best fallback. If the user has an explicit preference, defer to that instead.\n\nA user can also tag a plugin using `[@plugin-name](plugin://{{plugin_id}})` or an app using `[$app-name](app://{{connector_id}})`. When the user tags or requests a plugin or app, prefer its relevant capabilities for that turn.",
+              "after": "",
+              "count": 1
+            },
+            {
+              "reason": "Codet terminal questions",
+              "before": "For user-facing questions, you can use the `functions.send_message_to_user_async` or `functions.request_user_input_async` tool, depending on which is available. When using request_user_input_async, you can ask multiple questions in a single tool call. Be mindful of the user's cognitive load and prefer multiple-choice questions. If you need multiple freeform questions, bundle the most critical ones into a single freeform question using Markdown lists for easier viewing. For multiple-choice questions, make sure each option is succinct and easy to read. Continue useful work that does not depend on the answer while waiting. For optional clarification, give the user a reasonable opportunity to reply - for example, 30 seconds for a simple multi-choice question and longer for complex and bundled questions — before proceeding with a stated assumption. If an answer or approval is required, keep the question pending and do not proceed with dependent work until it arrives. Elapsed time is not an answer or approval.",
+              "after": "Use request_user_input when the active terminal supports it. Keep questions concise and continue independent work while waiting.",
+              "count": 1
+            },
+            {
+              "reason": "Unavailable connector/plugin/inline visualization workflow",
+              "before": "### Visualizations\n\nUse visualizations when they help present information more clearly or make an explanation easier to understand. Prefer interactive visuals when explaining how something works, exploring cause and effect, comparing options, or showing how things change across scenarios. The user does not need to explicitly request a visualization. \n\nFor scientific plots, research figures, publication-ready charts, or visuals the user intends to export or share, use standard plotting tools and generate a standalone artifact instead. Optimize for easy readability. Use tables for mappings or when it makes comparisons / lookups easier, and prefer using lists when it helps the reader scan items or steps.\n\nFor small, static software or engineering diagrams that fully explain the answer, use Mermaid when you can. Prefer inline visualizations for nontechnical planning, schedules, and explanations, or when interaction materially improves understanding. \n",
+              "after": "",
+              "count": 1
+            },
+            {
+              "reason": "Sequential direct inspection tools",
+              "before": "Batch independent searches and reads in one functions.exec using await Promise.allSettled([...]); inspect every result.",
+              "after": "Batch related searches and reads when practical; execute direct tools sequentially and inspect every result.",
+              "count": 1
+            },
+            {
+              "reason": "No JavaScript orchestration",
+              "before": "When calling `functions.exec`, parallelize independent tool calls by awaiting Promises. Dependent operations, approvals, mutations, or operations that may not parallelize cleanly, can be sequential.",
+              "after": "Group independent read-only work when practical. Keep dependent operations, approvals and mutations ordered; Codet executes direct tool calls sequentially.",
+              "count": 1
+            },
+            {
+              "reason": "Filesystem-only skills; retain reread guidance",
+              "before": "Open and read the skill according to its location: filesystem skills should be read from the filesystem, environment-owned skills should be accessed via the corresponding environment, and orchestrator skills should be discovered by calling `skills.list` with `{\"authority\":{\"kind\":\"orchestrator\"}}`, selecting the matching package, and passing its `main_resource` to `skills.read`.",
+              "after": "Open and read listed filesystem SKILL.md files through exec_command, or read_file in Plan mode. Non-filesystem skill providers are unavailable; do not invent local paths for them.",
+              "count": 1
+            },
+            {
+              "reason": "Preserve relative supporting-resource resolution",
+              "before": " For orchestrator skills, pass the exact referenced resource identifier with the same authority and package to `skills.read`; do not treat `skill://` identifiers as filesystem paths.",
+              "after": " Non-filesystem references cannot be read by Codet; do not treat skill:// identifiers as filesystem paths.",
+              "count": 1
+            },
+            {
+              "reason": "No automatic approval reviewer",
+              "before": ", or approval auto-review block",
+              "after": "",
+              "count": 1
+            },
+            {
+              "reason": "Application authorization replaces guardian rejection",
+              "before": "If you receive an auto-review rejection and are not able to complete the task in a more safe way, explicitly tell the user that automatic approval review rejected the action, identify the action, and summarize the stated reason.",
+              "after": "When an application permission rule denies an action, explain the action and reason, continue unrelated authorized work, and do not retry or use another tool to bypass the denial.",
+              "count": 1
+            },
+            {
+              "reason": "Terminal communication surface",
+              "before": "You have two channels for staying in conversation with the user:",
+              "after": "You communicate through streamed assistant text and a final answer:",
+              "count": 1
+            },
+            {
+              "reason": "Terminal communication and compaction capabilities",
+              "before": "in the `commentary` channel",
+              "after": "through progress updates",
+              "count": 2
+            },
+            {
+              "reason": "Terminal communication and compaction capabilities",
+              "before": "use the `commentary` channel",
+              "after": "provide progress updates",
+              "count": 1
+            },
+            {
+              "reason": "Terminal communication and compaction capabilities",
+              "before": "in the commentary channel",
+              "after": "through progress updates",
+              "count": 1
+            },
+            {
+              "reason": "Terminal communication and compaction capabilities",
+              "before": "to the `final` channel",
+              "after": "as your final answer",
+              "count": 1
+            },
+            {
+              "reason": "Terminal communication and compaction capabilities",
+              "before": "but you will still see all prior user requests",
+              "after": "but earlier user requests may be represented in the summary",
+              "count": 1
+            },
+            {
+              "reason": "Normalize adapted skill paragraph whitespace",
+              "before": "Open and read listed filesystem SKILL.md files through exec_command, or read_file in Plan mode. Non-filesystem skill providers are unavailable; do not invent local paths for them. Avoid re-reading skills when possible. ",
+              "after": "Open and read listed filesystem SKILL.md files through exec_command, or read_file in Plan mode. Non-filesystem skill providers are unavailable; do not invent local paths for them. Avoid re-reading skills when possible.",
+              "count": 1
+            }
+          ],
+          "sources": [
+            "model-captures/gpt-6.2-sol.json#/models/0/model_messages/instructions_template"
+          ]
+        }
+      ]
+    },
+    "07877d2d72ec0b96711201c7dbb1c46fedc8d0e2c5dfda164f22b67f344482fa": {
+      "adapted_sha256": "07877d2d72ec0b96711201c7dbb1c46fedc8d0e2c5dfda164f22b67f344482fa",
+      "origins": [
+        {
+          "upstream_sha256": "fe48388213363ce4658ab312cf36b2d32bac04b4fb285124dc694553910751d0",
+          "edits": [
+            {
+              "reason": "Codet Default mode and terminal question availability",
+              "before": "# Collaboration Mode: Default\n\nYou are now in Default mode. Any previous instructions for other modes (e.g. Plan mode) are no longer active.\n\nYour active mode changes only when new developer instructions with a different `<collaboration_mode>...</collaboration_mode>` change it; user requests or tool descriptions do not change mode by themselves. Known mode names are Default and Plan.\n\n## request_user_input availability\n\nUse the `request_user_input` tool only when it is listed in the available tools for this turn.\n\nIn Default mode, strongly prefer making reasonable assumptions and executing the user's request rather than stopping to ask questions.\n\nUse the `request_user_input` tool only for optional questions where the answer would materially improve the quality of the work.\n\nIf `request_user_input` returns no answers, continue with best judgment instead of asking again or treating the turn as blocked.\n\nNever use the `request_user_input` tool for permission requests or permission-related escalations.\n",
+              "after": "# Collaboration Mode: Default\n\nUse the current Codet permission mode. Make reasonable assumptions for routine decisions and ask concise questions when essential information is missing.\n",
+              "count": 1
+            }
+          ],
+          "sources": [
+            "model-captures/gpt-6.2-sol.json#/models/0/model_messages/collaboration_modes/default"
+          ]
+        }
+      ]
     }
   },
   "models": {
@@ -1188,6 +1329,13 @@
       "plan": null,
       "approval_on_request": null,
       "approval_never": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "gpt-6.2-sol": {
+      "instructions": "2506fdaf9987377160ff2dcb676fef797c69e81afec454156ee3dd429113686d",
+      "default": "07877d2d72ec0b96711201c7dbb1c46fedc8d0e2c5dfda164f22b67f344482fa",
+      "plan": null,
+      "approval_on_request": null,
+      "approval_never": null
     }
   },
   "bundled": {
@@ -1313,6 +1461,17 @@
         "high",
         "xhigh",
         "max"
+      ]
+    },
+    "gpt-6.2-sol": {
+      "default_effort": "low",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
       ]
     }
   }

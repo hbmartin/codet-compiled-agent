@@ -7,6 +7,7 @@
 #include "process_helper.hpp"
 #include "prompt_support.hpp"
 #include "temp.hpp"
+#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <gmock/gmock.h>
@@ -62,7 +63,16 @@ TEST_F(Followup, SelectionRespectsConfiguredPairsAndExplicitFields) {
 }
 TEST_F(Followup, FreshCodexSelectionUsesCurrentSubscriptionModel) {
   config.configured = {"codex", ""};
-  EXPECT_EQ(resolve_selection(config).model, "gpt-6.2-sol");
+  const auto model = resolve_selection(config).model;
+  EXPECT_EQ(model, "gpt-6.2-sol");
+  const auto *prompt = model_prompt(model);
+  ASSERT_NE(prompt, nullptr);
+  ASSERT_NE(prompt->instructions, nullptr);
+  const auto catalog = model_catalog();
+  const auto entry = std::find_if(catalog.begin(), catalog.end(),
+                                  [&](const auto &row) { return row.at("model") == model; });
+  ASSERT_NE(entry, catalog.end());
+  EXPECT_EQ(entry->at("default_effort"), "low");
   EXPECT_EQ(resolve_selection(config, Selection{"codex", "saved"}).model, "saved");
 }
 TEST_F(Followup, EveryAdapterOmitsEmptyToolsAndKeepsNonemptyDeclarations) {

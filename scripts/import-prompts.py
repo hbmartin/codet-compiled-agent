@@ -36,6 +36,13 @@ def adapt(text, family):
                     "goal is completely handled.", "Codet identity without a model-family claim")
         replace("As Codex,", "As Codet,", "Codet identity")
         replace("as Codex:", "as Codet:", "Codet identity")
+        plugins = re.search(r"^# Plugins and Apps\n.*?(?=^# [^\n]+|\Z)", text, re.M | re.S)
+        if plugins:
+            replace(plugins.group(), "", "Unavailable connector and plugin workflows")
+        for paragraph in re.findall(r"^For user-facing questions, you can use the .*?$", text, re.M):
+            replace(paragraph, "Use request_user_input when the active terminal supports it. "
+                    "Keep questions concise and continue independent work while waiting.",
+                    "Codet terminal questions")
         for heading in ("# Apps (Connectors)", "# Plugins", "### Visualizations"):
             pattern = re.escape(heading) + r"\n.*?(?=\n#{1," + str(len(heading.split()[0])) + r"} |\Z)"
             for match in list(re.finditer(pattern, text, re.S)):
@@ -58,6 +65,10 @@ def adapt(text, family):
         replace('Open and read the skill according to its location: filesystem skills should be read from the filesystem, environment-owned skills should be access via the corresponding environment, and orchestrator skills should be discovered by calling `skills.list` with `{"authority":{"kind":"orchestrator"}}`, selecting the matching package, and passing its `main_resource` to `skills.read`.',
                 "Open and read listed filesystem SKILL.md files through exec_command, or read_file in Plan mode. Non-filesystem skill providers are unavailable; do not invent local paths for them.",
                 "Filesystem-only skills; retain reread guidance")
+        for instruction in re.findall(r"^Open and read the skill according to its location: .*?`skills\.read`\.", text, re.M):
+            replace(instruction, "Open and read listed filesystem SKILL.md files through exec_command, or read_file in Plan mode. "
+                    "Non-filesystem skill providers are unavailable; do not invent local paths for them.",
+                    "Filesystem-only skills; retain reread guidance")
         replace('For a filesystem path, open the file. For an environment-owned file, use the filesystem of the owning environment. For an orchestrator reference, call `skills.list` with `{"authority":{"kind":"orchestrator"}}`, select the matching package, and pass its `main_resource` to `skills.read`. For another non-filesystem reference, use its indicated tool or provider.',
                 "For a filesystem path, read it through exec_command, or read_file in Plan mode. Non-filesystem skill providers are unavailable; do not invent local paths for them.",
                 "Filesystem skills; preserve alias expansion and reading through EOF")
@@ -95,6 +106,11 @@ def adapt(text, family):
                               ("but you will still see all prior user requests", "but earlier user requests may be represented in the summary")):
             replace(before, after, "Terminal communication and compaction capabilities")
     if family == "mode":
+        if text.startswith("# Collaboration Mode: Default\n") and "## request_user_input availability" in text:
+            replace(text, "# Collaboration Mode: Default\n\n"
+                    "Use the current Codet permission mode. Make reasonable assumptions for routine "
+                    "decisions and ask concise questions when essential information is missing.\n",
+                    "Codet Default mode and terminal question availability")
         for line in list(text.splitlines()):
             if "active mode changes only" in line:
                 replace(line, "The mode is selected by Codet's permission_mode setting. Only a "
@@ -122,10 +138,24 @@ def adapt(text, family):
     return text, edits
 
 
-def import_bundle(catalog, supporting, modes, destination):
-    manifest = dict(version=1, sources={}, assets={}, models={}, bundled={}, catalog={})
-    for path in (catalog,):
-        manifest["sources"]["models-manager/models.json"] = hashlib.sha256(path.read_bytes()).hexdigest()
+def import_bundle(catalog, supporting, modes, destination, *, append_model=False):
+    catalog_bytes = catalog.read_bytes()
+    models = json.loads(catalog_bytes)["models"]
+    manifest_path = destination / "manifest.json"
+    catalog_source = "models-manager/models.json"
+    if append_model:
+        if len(models) != 1:
+            raise ValueError("Append requires a capture containing exactly one model")
+        slug = models[0]["slug"]
+        if not re.fullmatch(r"[a-zA-Z0-9._-]+", slug):
+            raise ValueError("Invalid model slug")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if slug in manifest["models"] or slug in manifest["catalog"]:
+            raise ValueError("Model is already bundled: " + slug)
+        catalog_source = f"model-captures/{slug}.json"
+    else:
+        manifest = dict(version=1, sources={}, assets={}, models={}, bundled={}, catalog={})
+    manifest["sources"][catalog_source] = hashlib.sha256(catalog_bytes).hexdigest()
 
     def asset(text, family, source):
         if text is None:
@@ -145,19 +175,23 @@ def import_bundle(catalog, supporting, modes, destination):
         origin["sources"].append(source)
         return key
 
-    for index, model in enumerate(json.loads(catalog.read_text(encoding="utf-8"))["models"]):
+    for index, model in enumerate(models):
         slug = model["slug"]
         if not re.fullmatch(r"[a-zA-Z0-9._-]+", slug):
             raise ValueError("Invalid model slug")
         messages = model.get("model_messages") or {}
         collaboration = messages.get("collaboration_modes") or {}
+        source = f"{catalog_source}#/models/{index}/model_messages"
         manifest["catalog"][slug] = {
             "default_effort": model.get("default_reasoning_level") or "",
             "efforts": [entry["effort"] for entry in model.get("supported_reasoning_levels", [])]}
         manifest["models"][slug] = {
-            "instructions": asset(messages.get("instructions_template"), "instructions", f"models-manager/models.json#/models/{index}/model_messages/instructions_template"),
-            **{mode: asset(collaboration.get(mode), "mode", f"models-manager/models.json#/models/{index}/model_messages/collaboration_modes/{mode}") for mode in ("default", "plan")},
-            **{f"approval_{policy}": asset((messages.get("approvals") or {}).get(policy), "approval", f"models-manager/models.json#/models/{index}/model_messages/approvals/{policy}") for policy in ("on_request", "never")}}
+            "instructions": asset(messages.get("instructions_template"), "instructions", source + "/instructions_template"),
+            **{mode: asset(collaboration.get(mode), "mode", f"{source}/collaboration_modes/{mode}") for mode in ("default", "plan")},
+            **{f"approval_{policy}": asset((messages.get("approvals") or {}).get(policy), "approval", f"{source}/approvals/{policy}") for policy in ("on_request", "never")}}
+    if append_model:
+        write_utf8(manifest_path, json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+        return
     sources = {"compact": supporting / "templates/compact/prompt.md",
                "summary_prefix": supporting / "templates/compact/summary_prefix.md",
                "default": modes / "templates/default.md", "plan": modes / "templates/plan.md",
@@ -170,7 +204,7 @@ def import_bundle(catalog, supporting, modes, destination):
         family = "mode" if name in ("default", "plan") else "approval" if name.startswith("approval_") else name
         manifest["bundled"][name] = asset(path.read_text(encoding="utf-8"), family, source)
     destination.mkdir(parents=True, exist_ok=True)
-    write_utf8(destination / "manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+    write_utf8(manifest_path, json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
     retained = {"assets": set(manifest["assets"]), "upstream": {
         o["upstream_sha256"] for a in manifest["assets"].values() for o in a["origins"]}}
     for directory, keys in retained.items():
@@ -182,8 +216,12 @@ def import_bundle(catalog, supporting, modes, destination):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--catalog", type=Path, required=True)
-    parser.add_argument("--supporting", type=Path, required=True)
-    parser.add_argument("--modes", type=Path, required=True)
+    parser.add_argument("--supporting", type=Path)
+    parser.add_argument("--modes", type=Path)
+    parser.add_argument("--append-model", action="store_true")
     parser.add_argument("--output", type=Path, default=ROOT / "prompts")
     args = parser.parse_args()
-    import_bundle(args.catalog, args.supporting, args.modes, args.output)
+    if not args.append_model and (args.supporting is None or args.modes is None):
+        parser.error("--supporting and --modes are required for a full import")
+    import_bundle(args.catalog, args.supporting, args.modes, args.output,
+                  append_model=args.append_model)
