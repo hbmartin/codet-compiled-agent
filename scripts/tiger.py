@@ -19,6 +19,7 @@ from tiger_distribution import (
     validate_ca,
     write_inputs,
 )
+from tiger_terminfo import portable_terminfo
 from validation_evidence import atomic_json
 from verified_sources import file_hash
 
@@ -153,6 +154,7 @@ def main():
         mounts = []
         command = []
         if args.action == "package-portable":
+            portable_terminfo(context.manifest)
             certificate = selected_file(
                 parser, args.ca_bundle or dependency_root(ROOT) / "tiger-cacert.pem"
             )

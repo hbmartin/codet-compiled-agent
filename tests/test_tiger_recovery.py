@@ -99,7 +99,7 @@ class PinnedPackaging(DistributionFixture):
         def copy_tree(source,destination,*args,**kwargs):
             result=tree(source,destination,*args,**kwargs)
             if Path(source)==self.root/"build/tiger-sysroot/opt/tigr/share/terminfo":
-                (Path(destination)/"d/dumb").write_text("transient wrong terminal data")
+                (Path(destination)/"64/dumb").write_text("transient wrong terminal data")
             return result
         with patch.object(shutil,"copytree",side_effect=copy_tree):
             with self.assertRaisesRegex(ValueError,"copied sysroot tree differs"):
@@ -213,7 +213,7 @@ class DependencyInputs(DistributionFixture):
     def test_recipe_cache_has_no_distribution_metadata_and_rejects_unknown_lock_formats(self):
         from test_tiger_packaging import load_script
         module=load_script('build-tiger-sysroot')
-        for name in ('build-tiger-sysroot.py','verified_sources.py','dependency_paths.py','compiled_recipe.py'):
+        for name in ('build-tiger-sysroot.py','verified_sources.py','dependency_paths.py','compiled_recipe.py','tiger_terminfo.py'):
             self.write('scripts/'+name,'stable build helper')
         lock=dict(format=1,dependencies=[],patches=[],ca_bundle=dict(version='old'),tigerports_revision='old')
         stage=self.root/'build/tiger-sysroot'
@@ -235,7 +235,7 @@ class DependencyInputs(DistributionFixture):
     def test_sysroot_cache_ignores_distribution_policy_but_tracks_build_inputs(self):
         from test_tiger_packaging import load_script
         module=load_script("build-tiger-sysroot")
-        for name in ("build-tiger-sysroot.py","verified_sources.py","dependency_paths.py","compiled_recipe.py"):
+        for name in ("build-tiger-sysroot.py","verified_sources.py","dependency_paths.py","compiled_recipe.py","tiger_terminfo.py"):
             self.write("scripts/"+name,"build input "+name)
         lock=dict(format=1,dependencies=[dict(name="curl",sha256="a"*64)],patches=[],ca_bundle=dict(version="old"))
         def key():

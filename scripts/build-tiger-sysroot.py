@@ -7,9 +7,11 @@ import os
 import pathlib
 import shutil
 import subprocess
+import tempfile
 
 from compiled_recipe import compiled_recipe
 from dependency_paths import dependency_root
+from tiger_terminfo import ncurses_layout, normalize_terminfo
 from verified_sources import extract_verified, file_hash, remove_tree, tree_hashes
 
 ROOT=pathlib.Path(__file__).resolve().parents[1]
@@ -36,7 +38,8 @@ SYSROOT_FORMAT = 2
 def sysroot_fingerprint(root, lock, prefix, flags, toolchain, compiler_digest):
     # Distribution-only CA/document/archive policy never changes compiled dependencies.
     payload = json.dumps(compiled_recipe(lock), sort_keys=True).encode()
-    for name in ('build-tiger-sysroot.py', 'verified_sources.py', 'dependency_paths.py', 'compiled_recipe.py'):
+    for name in ('build-tiger-sysroot.py', 'verified_sources.py', 'dependency_paths.py',
+                 'compiled_recipe.py', 'tiger_terminfo.py'):
         payload += (root / 'scripts' / name).read_bytes()
     payload += prefix.encode() + flags.encode() + toolchain.encode() + compiler_digest.encode()
     return hashlib.sha256(payload).hexdigest()
@@ -71,6 +74,7 @@ def main():
         environment=os.environ.copy();environment.update(CC=CC,CXX=CC.replace('gcc','g++'),AR=CC.replace('gcc','ar'),RANLIB=CC.replace('gcc','ranlib'),NM=CC.replace('gcc','nm'),STRIP=CC.replace('gcc','strip'),CFLAGS=FLAGS,CXXFLAGS=FLAGS,CPPFLAGS=f'-I{include}/LegacySupport -I{include}',LDFLAGS=f'{FLAGS} -Wl,-headerpad_max_install_names -L{lib}',PKG_CONFIG_LIBDIR=str(lib/'pkgconfig'),ZERO_AR_DATE='1')
         source_hash=fingerprint
         source_trees={}
+        terminfo = None
         for dep in lock['dependencies']:
           name=dep['name'];source=BUILD/name
           extract_verified(dependency_root(ROOT)/('tiger-'+name+'.tar'), dep['sha256'], source)
@@ -107,8 +111,27 @@ def main():
               args+=['--with-zlib='+str(installed),'--with-openssl='+str(installed/'libexec/openssl3'),'--with-ca-bundle='+PREFIX+'/share/curl/curl-ca-bundle.crt','--disable-ldap','--disable-ldaps','--without-libpsl','--without-brotli','--without-zstd','--without-libidn2','--without-nghttp2','--without-nghttp3','--without-ngtcp2','--without-libssh2','--without-gssapi','--disable-ares','--disable-rtsp','--disable-dict','--disable-telnet','--disable-tftp','--disable-smb','--disable-pop3','--disable-imap','--disable-smtp']
             if name=='ncurses':args+=['--with-shared','--without-debug','--without-ada','--without-cxx','--without-cxx-binding','--enable-widec','--disable-lib-suffixes','--enable-overwrite','--without-progs','--without-tests','--disable-stripping','--disable-mixed-case']
             if name=='libedit':args+=['--disable-examples'];e['LIBS']='-lncurses -lMacportsLegacySupport'
-            run(args,source,e);run(['make','-j'+JOBS],source,e);run(['make','install',f'DESTDIR={STAGE}'],source,e)
+            run(args,source,e);run(['make','-j'+JOBS],source,e)
+            install = ['make', 'install', f'DESTDIR={STAGE}']
+            if name == 'ncurses':
+              layout = ncurses_layout(source / 'include/ncurses_cfg.h')
+              if layout != 'hex':
+                raise SystemExit('Tiger ncurses was not configured for hex terminfo')
+              with tempfile.TemporaryDirectory(prefix='tiger-terminfo-', dir='/tmp') as temporary:
+                scratch = pathlib.Path(temporary)
+                probe = scratch / 'CaseProbe'
+                probe.touch()
+                if (scratch / 'caseprobe').exists():
+                  raise SystemExit('Tiger terminfo needs case-sensitive build scratch space')
+                native_db = scratch / 'share/terminfo'
+                run([*install, f'TICDIR={native_db}'], source, e)
+                excluded = normalize_terminfo(native_db, installed / 'share/terminfo')
+                terminfo = dict(layout=layout, excluded_aliases=excluded)
+            else:
+              run(install,source,e)
         manifest=dict(sysroot_format=SYSROOT_FORMAT,recipe=recipe,toolchain=CC,toolchain_image=os.environ.get("CODET_TOOLCHAIN_ID", ""),flags=FLAGS,prefix=PREFIX,source_hash=source_hash,source_trees=source_trees,outputs=tree_hashes(STAGE, exclude_manifest=True))
+        if terminfo is not None:
+          manifest['terminfo'] = terminfo
         (STAGE/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
         previous = final.with_name('.tiger-sysroot-previous')
         if previous.exists(): remove_tree(previous)

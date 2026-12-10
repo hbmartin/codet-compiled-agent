@@ -14,7 +14,12 @@ Choose the instructions matching your archive:
   Runtime dylibs, terminal data, and a PEM CA bundle are included; TigerPorts
   installation is not required. Keep the folder together and use the top-level
   `./codet`, `./codet_tests`, and `./codet_persistence_bench` launchers. They select
-  the bundled terminal data and TLS trust. `CODET_CA_BUNDLE` can select another
+  the bundled terminal data and TLS trust. The portable verification report
+  records the hex directory layout used by the bundled ncurses library.
+  It lists excluded aliases by their source database paths before conversion.
+  To repackage an older build whose sysroot lacks the layout record, rebuild
+  the Tiger sysroot and the application first.
+  `CODET_CA_BUNDLE` can select another
   PEM file for origin and HTTPS-proxy trust. Inspect the Mach-O executable with
   `otool -L ./bin/codet` when Developer Tools are installed. The acceptance script records unavailable dependency inspection and continues when `otool` is absent.
 - **TigerPorts:** extract `codet-tiger-ppc.tar.gz` and enter `codet-tiger`. Install
