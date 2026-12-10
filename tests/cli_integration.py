@@ -536,6 +536,39 @@ class CliTests(unittest.TestCase):
         self.assertEqual(resumed.returncode,0,resumed.stderr)
         self.assertEqual(rows()[-1][0],session)
 
+    def test_default_codex_effort_preflight_and_saved_model_overrides(self):
+        import sqlite3
+
+        (self.home / 'auth.json').write_text(json.dumps({'codex': {'access_token': 'fixture'}}))
+        (self.home / 'config.toml').write_text(
+            f"[providers.codex]\nbase_url='http://127.0.0.1:{self.server.server_port}/codex'\n"
+        )
+        rejected = self.run_cli('exec', '-c', "model_reasoning_effort='minimal'", 'simple')
+        self.assertEqual(rejected.returncode, 2, rejected.stderr)
+        self.assertIn('Unsupported reasoning effort for gpt-6.2-sol', rejected.stderr)
+        self.assertEqual(self.server.requests, [])
+
+        first = self.run_cli('exec', '--model', 'gpt-5.5', '--json', 'original history')
+        self.assertEqual(first.returncode, 0, first.stderr)
+        parent = json.loads(first.stdout.splitlines()[0])['thread_id']
+        forked = self.run_cli('exec', 'fork', parent, '--model', 'gpt-6.2-sol', '--json', 'child')
+        self.assertEqual(forked.returncode, 0, forked.stderr)
+        child = json.loads(forked.stdout.splitlines()[0])['thread_id']
+        self.assertNotEqual(child, parent)
+        with contextlib.closing(sqlite3.connect(self.home / 'state.sqlite3')) as db:
+            self.assertEqual(dict(db.execute('SELECT id,model FROM sessions')),
+                             {parent: 'gpt-5.5', child: 'gpt-6.2-sol'})
+        resumed = self.run_cli('exec', 'resume', parent, '--model', 'gpt-6.2-sol', '--json', 'resumed')
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertEqual(json.loads(resumed.stdout.splitlines()[0])['thread_id'], parent)
+        self.assertEqual([request['body']['model'] for request in self.server.requests],
+                         ['gpt-5.5', 'gpt-6.2-sol', 'gpt-6.2-sol'])
+        for session in (parent, child):
+            exported = self.run_cli('export', session, '--output-format=json')
+            self.assertEqual(exported.returncode, 0, exported.stderr)
+            self.assertTrue(any(message.get('text') == 'original history'
+                                for message in json.loads(exported.stdout)['messages']))
+
     def test_effort_inherits_until_selected_and_survives_resume_and_fork(self):
         import sqlite3
         result=self.run_cli('exec','--json','simple');self.assertEqual(result.returncode,0,result.stderr)
@@ -817,10 +850,12 @@ class CliTests(unittest.TestCase):
             self.assertIn(text,received);received=b''
         try:
             wait_for(b'codet>')
-            os.write(master,b'/model gpt-6.1-sol high\n');wait_for(b'Model: gpt-6.1-sol; effort: high')
-            os.write(master,b'/model gpt-6.1-sol invalid\n');wait_for(b'Unsupported reasoning effort')
+            os.write(master,b'/model\n');wait_for(b'"model": "gpt-6.2-sol"')
+            os.write(master,b'/model gpt-6.2-sol\n');wait_for(b'Model: gpt-6.2-sol; effort: low')
+            os.write(master,b'/model gpt-6.2-sol high\n');wait_for(b'Model: gpt-6.2-sol; effort: high')
+            os.write(master,b'/model gpt-6.2-sol invalid\n');wait_for(b'Unsupported reasoning effort')
             with sqlite3.connect(self.home/'state.sqlite3') as db:
-                self.assertEqual(db.execute('SELECT model,reasoning_effort FROM sessions ORDER BY rowid DESC LIMIT 1').fetchone(),('gpt-6.1-sol','high'))
+                self.assertEqual(db.execute('SELECT model,reasoning_effort FROM sessions ORDER BY rowid DESC LIMIT 1').fetchone(),('gpt-6.2-sol','high'))
             os.write(master,b'/quit\n')
             deadline=time.monotonic()+5
             while p.poll() is None and time.monotonic()<deadline:

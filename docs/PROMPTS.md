@@ -22,6 +22,11 @@ python3 scripts/import-prompts.py \
   --modes /path/to/codex-rs/collaboration-mode-templates
 ```
 
+To add one model to an existing bundle, supply a capture with one record in its
+`models` array and run `python3 scripts/import-prompts.py --append-model --catalog CAPTURE.json`.
+Include the slug, reasoning effort metadata, and model messages in the capture.
+The importer records the capture hash alongside the existing source hashes.
+
 `prompts/upstream` retains deduplicated original UTF-8 text. `prompts/assets` contains adapted
 text. The manifest records full source hashes, JSON pointers, original/adapted content hashes,
 and ordered exact before/after edits with occurrence counts and reasons. The separate `catalog` section captures only model slugs and default/supported reasoning efforts for local selection; adapted prompt assets are unchanged. Multiple originals

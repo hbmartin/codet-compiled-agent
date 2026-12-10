@@ -142,3 +142,20 @@ class PromptBundle(unittest.TestCase):
             before = {str(p.relative_to(output)): p.read_bytes() for p in output.rglob("*") if p.is_file()}
             importer.import_bundle(catalog, supporting, modes, output)
             self.assertEqual(before, {str(p.relative_to(output)): p.read_bytes() for p in output.rglob("*") if p.is_file()})
+            additional = root / "addition.json"
+            additional.write_text(json.dumps({"models": [{
+                "slug": "added",
+                "default_reasoning_level": "low",
+                "supported_reasoning_levels": [{"effort": "low"}],
+                "model_messages": {"instructions_template": "You are Codex, added fixture."},
+            }]}), encoding="utf-8")
+            importer.import_bundle(additional, None, None, output, append_model=True)
+            updated = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(updated["bundled"], manifest["bundled"])
+            self.assertEqual({key: updated["models"][key] for key in manifest["models"]},
+                             manifest["models"])
+            self.assertEqual(updated["catalog"]["added"], {"default_effort": "low", "efforts": ["low"]})
+            self.assertEqual(updated["sources"]["model-captures/added.json"],
+                             hashlib.sha256(additional.read_bytes()).hexdigest())
+            with self.assertRaisesRegex(ValueError, "already bundled"):
+                importer.import_bundle(additional, None, None, output, append_model=True)
