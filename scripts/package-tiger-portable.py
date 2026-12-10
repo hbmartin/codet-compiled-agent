@@ -4,7 +4,6 @@
 import argparse
 import hashlib
 import json
-import os
 import pathlib
 import shutil
 import subprocess
@@ -21,6 +20,7 @@ from tiger_distribution import (
 )
 from tiger_distribution import required_notices as shared_required_notices
 from tiger_macho import MachO
+from tiger_terminfo import portable_terminfo, verify_hex_tree
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 TOOLS = "/usr/local/bin/powerpc-apple-darwin8-"
@@ -37,44 +37,6 @@ def digest(path):
 
 def required_notices():
     return shared_required_notices(ROOT)
-
-
-def bundle_terminfo(source, destination):
-    destination.mkdir()
-    excluded_aliases = []
-    for entry in sorted(source.glob("*/*")):
-        if entry.name == ".DS_Store" or not (entry.is_symlink() or entry.is_file()):
-            continue
-        try:
-            target = entry.resolve(strict=True)
-        except (OSError, RuntimeError):
-            target = None
-        if target is None or not target.is_relative_to(source) or not target.is_file():
-            excluded_aliases.append(entry.relative_to(source).as_posix())
-            continue
-
-        # Tiger ncurses is built with --disable-mixed-case. The host's tic can
-        # use letter directories, so derive the target bucket from the name.
-        bucket = destination / f"{os.fsencode(entry.name)[0]:02x}"
-        bucket.mkdir(exist_ok=True)
-        bundled = bucket / entry.name
-        data = target.read_bytes()
-        if bundled.exists() and bundled.read_bytes() != data:
-            raise SystemExit("Conflicting terminal entry: " + entry.name)
-        bundled.write_bytes(data)
-
-    for name in (
-        "64/dumb",
-        "76/vt100",
-        "78/xterm",
-        "78/xterm-color",
-        "78/xterm-256color",
-        "73/screen",
-        "73/screen-256color",
-    ):
-        if not (destination / name).is_file():
-            raise SystemExit("Missing required terminal entry: " + name)
-    return excluded_aliases
 
 
 def main():
@@ -101,6 +63,10 @@ def main():
     original = context.verified_report()
     sysroot = ROOT / "build/tiger-sysroot"
     manifest = context.manifest
+    try:
+        excluded_terminfo_aliases = portable_terminfo(manifest)
+    except ValueError as error:
+        parser.error(str(error))
     prefix = manifest["prefix"]
     dist = ROOT / "build/dist"
     dist.mkdir(exist_ok=True)
@@ -209,14 +175,12 @@ def main():
             report["binaries" if target in binaries else "runtime_libraries"].append(record)
         (package / "share/curl/curl-ca-bundle.crt").write_bytes(certificate_data)
         terminfo = sysroot / prefix.lstrip("/") / "share/terminfo"
-        if not terminfo.is_dir():
-            raise SystemExit("Missing bundled terminfo")
-        verified_terminfo = pathlib.Path(temporary).resolve() / "terminfo"
-        shutil.copytree(terminfo, verified_terminfo, symlinks=True)
-        context.verify_copied_tree(prefix.lstrip("/") + "/share/terminfo", verified_terminfo)
-        report["excluded_terminfo_aliases"] = bundle_terminfo(
-            verified_terminfo, package / "share/terminfo"
-        )
+        bundled_terminfo = package / "share/terminfo"
+        shutil.copytree(terminfo, bundled_terminfo, symlinks=True, ignore=shutil.ignore_patterns(".DS_Store"))
+        context.verify_copied_tree(prefix.lstrip("/") + "/share/terminfo", bundled_terminfo)
+        verify_hex_tree(bundled_terminfo)
+        report["terminfo_layout"] = manifest["terminfo"]["layout"]
+        report["excluded_terminfo_aliases"] = excluded_terminfo_aliases
         for binary in binaries:
             launcher = package / binary.name
             launcher.write_text(

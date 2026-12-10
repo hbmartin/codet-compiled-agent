@@ -29,6 +29,7 @@ SCRIPTS = ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import tiger_distribution as distribution  # noqa: E402 -- standalone scripts
 import tiger_provenance as provenance  # noqa: E402 -- standalone scripts
+import tiger_terminfo as terminfo  # noqa: E402 -- standalone scripts
 from tiger_macho import MachO  # noqa: E402 -- standalone scripts
 from validation_evidence import atomic_json  # noqa: E402 -- standalone scripts
 from verified_sources import file_hash  # noqa: E402 -- standalone scripts
@@ -102,21 +103,18 @@ class DistributionFixture(unittest.TestCase):
         self.write("tests/fixtures/events-v1.jsonl", "{}\n")
         self.write("CMakeLists.txt", "cmake_minimum_required(VERSION 3.20)\n")
         self.write("src/modern/fixture.cpp", "int frozen;\n")
-        self.write("build/tiger-sysroot/manifest.json", json.dumps(dict(sysroot_format=2,recipe=dict(dependencies=[],patches=[]),prefix="/opt/tigr")))
-        for name in [
-            "d/dumb",
-            "v/vt100",
-            "x/xterm",
-            "x/xterm-color",
-            "x/xterm-256color",
-            "s/screen",
-            "s/screen-256color",
-        ]:
+        self.write(
+            "build/tiger-sysroot/manifest.json",
+            json.dumps(dict(sysroot_format=2, recipe=dict(dependencies=[], patches=[]),
+                            prefix="/opt/tigr", terminfo=dict(
+                                layout="hex", excluded_aliases=["x/xterm-broken"]))),
+        )
+        for name in terminfo.REQUIRED:
             self.write("build/tiger-sysroot/opt/tigr/share/terminfo/" + name, "terminal")
-        terminfo = self.root / "build/tiger-sysroot/opt/tigr/share/terminfo"
-        (terminfo / "x/xterm-color").write_bytes(b"color capabilities")
-        (terminfo / "s/screen-fixture").symlink_to("../x/xterm-color")
-        (terminfo / "x/xterm-broken").symlink_to("xterm-missing")
+        self.write("build/tiger-sysroot/opt/tigr/share/terminfo/45/Eterm", "X terminal")
+        self.write("build/tiger-sysroot/opt/tigr/share/terminfo/65/eterm", "Emacs terminal")
+        self.write("build/tiger-sysroot/opt/tigr/share/terminfo/78/xterm-color", "color capabilities")
+        self.write("build/tiger-sysroot/opt/tigr/share/terminfo/73/screen-fixture", "color capabilities")
         self.write("build/tiger-sysroot/opt/tigr/share/terminfo/72/rxvt", "hex entry")
 
         def git(argv, **kwargs):
@@ -194,9 +192,66 @@ class DistributionFixture(unittest.TestCase):
             portable.main()
 
 
+class TerminfoStaging(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="codet-terminfo-test-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.source = self.root / "native-tic"
+        self.destination = self.root / "sysroot-terminfo"
+        for name in terminfo.REQUIRED:
+            leaf = Path(name).name
+            path = name if leaf in ("Eterm", "eterm") else Path(leaf[0]) / leaf
+            self.write(path, leaf.encode())
+
+    def write(self, name, data):
+        file = self.source / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(data)
+
+    def test_staging_separates_initials_and_resolves_aliases_before_copy(self):
+        (self.source / "s/screen-alias").symlink_to("../x/xterm-color")
+        (self.source / "x/xterm-broken").symlink_to("xterm-missing")
+        excluded = terminfo.normalize_terminfo(self.source, self.destination)
+        self.assertEqual(excluded, ["x/xterm-broken"])
+        for name, data in {
+            "45/Eterm": b"Eterm", "65/eterm": b"eterm", "73/screen-alias": b"xterm-color",
+        }.items():
+            entry = self.destination / name
+            self.assertFalse(entry.is_symlink())
+            self.assertEqual(entry.read_bytes(), data)
+
+    def test_misplaced_and_colliding_entries_fail(self):
+        for path, expected in (
+            ("root-entry", "Unexpected Tiger terminfo path"),
+            ("x/nested/entry", "Unexpected Tiger terminfo path"),
+            ("78/xterm", "Conflicting Tiger terminfo entry"),
+        ):
+            with self.subTest(path=path):
+                self.write(path, b"unexpected")
+                with self.assertRaisesRegex(ValueError, expected):
+                    terminfo.normalize_terminfo(self.source, self.destination)
+                (self.source / path).unlink()
+                if path.startswith("x/nested/"):
+                    (self.source / "x/nested").rmdir()
+                shutil.rmtree(self.destination)
+
+    def test_layout_comes_from_ncurses_config_and_is_required_for_portable(self):
+        header = self.root / "ncurses_cfg.h"
+        header.write_text("/* #undef MIXEDCASE_FILENAMES */\n")
+        self.assertEqual(terminfo.ncurses_layout(header), "hex")
+        header.write_text("#define MIXEDCASE_FILENAMES 1\n")
+        layout = terminfo.ncurses_layout(header)
+        self.assertEqual(layout, "letter")
+        for manifest in ({}, {"terminfo": {"layout": layout, "excluded_aliases": []}}):
+            with self.subTest(manifest=manifest):
+                with self.assertRaisesRegex(ValueError, "Rebuild with python3 scripts/tiger.py sysroot"):
+                    terminfo.portable_terminfo(manifest)
+
+
 class PortablePackaging(DistributionFixture):
-    def test_archive_uses_tiger_terminfo_buckets_and_resolves_aliases(self):
-        self.write("build/tiger-sysroot/opt/tigr/share/terminfo/x/.DS_Store", "Finder metadata")
+    def test_archive_uses_verified_hex_terminfo_and_source_relative_alias_report(self):
+        self.write("build/tiger-sysroot/opt/tigr/share/terminfo/78/.DS_Store", "Finder metadata")
         self.package()
         with tarfile.open(self.archive) as archive:
             root = "codet-tiger/share/terminfo/"
@@ -204,6 +259,8 @@ class PortablePackaging(DistributionFixture):
                 ("78/xterm-color", b"color capabilities"),
                 ("73/screen-fixture", b"color capabilities"),
                 ("72/rxvt", b"hex entry"),
+                ("45/Eterm", b"X terminal"),
+                ("65/eterm", b"Emacs terminal"),
             ):
                 with self.subTest(path=path):
                     member = archive.getmember(root + path)
@@ -211,8 +268,9 @@ class PortablePackaging(DistributionFixture):
                     self.assertEqual(archive.extractfile(member).read(), expected)
             self.assertNotIn(root + "x/xterm-color", archive.getnames())
             self.assertNotIn(root + "78/xterm-broken", archive.getnames())
-            self.assertNotIn(root + "2e/.DS_Store", archive.getnames())
+            self.assertNotIn(root + "78/.DS_Store", archive.getnames())
             report = json.load(archive.extractfile("codet-tiger/portable-verification.json"))
+            self.assertEqual(report["terminfo_layout"], "hex")
             self.assertEqual(report["excluded_terminfo_aliases"], ["x/xterm-broken"])
 
     def test_both_variants_use_complete_frozen_notices_and_sources(self):
