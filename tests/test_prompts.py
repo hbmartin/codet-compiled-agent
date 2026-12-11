@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -143,14 +144,23 @@ class PromptBundle(unittest.TestCase):
             asset = manifest["assets"][manifest["bundled"][key]]
             self.assertTrue(all(not o["edits"] for o in asset["origins"]))
 
-    def test_bundled_gpt_62_capture_matches_its_source_and_adapted_assets(self):
+    def test_manifest_capture_sources_exist_and_match_hashes(self):
+        bundle = ROOT / "prompts"
+        manifest = json.loads((bundle / "manifest.json").read_bytes())
+        for source, source_hash in manifest["sources"].items():
+            if source.startswith("model-captures/"):
+                with self.subTest(source=source):
+                    path = bundle / source
+                    self.assertTrue(path.is_file(), f"Missing capture {source}")
+                    self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), source_hash)
+
+    def test_bundled_gpt_62_capture_matches_its_catalog_and_adapted_assets(self):
         bundle = ROOT / "prompts"
         manifest = json.loads((bundle / "manifest.json").read_bytes())
         slug = "gpt-6.2-sol"
         source = f"model-captures/{slug}.json"
-        data = (bundle / source).read_bytes()
-        self.assertEqual(hashlib.sha256(data).hexdigest(), manifest["sources"][source])
-        model, = json.loads(data)["models"]
+        self.assertIn(source, manifest["sources"])
+        model, = json.loads((bundle / source).read_bytes())["models"]
         self.assertEqual(model["slug"], slug)
         self.assertEqual(manifest["catalog"][slug], {
             "default_effort": model["default_reasoning_level"],
@@ -214,8 +224,8 @@ class PromptBundle(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "already bundled"):
                 importer.import_bundle(additional, None, None, output, append_model=True)
 
-            def refresh():
-                importer.import_bundle(catalog, supporting, modes, output)
+            def refresh(*, retire_captures=()):
+                importer.import_bundle(catalog, supporting, modes, output, retire_captures=retire_captures)
                 return json.loads((output / "manifest.json").read_bytes())
 
             def output_files():
@@ -271,9 +281,18 @@ class PromptBundle(unittest.TestCase):
                     catalog.write_bytes(json.dumps(primary).encode("utf-8") if primary_supplies_slug else primary_bytes)
                     saved.write_bytes(saved_data)
                     self.assertEqual(refresh()["sources"][saved_source], saved_hash)
+                    before_failure = output_files()
+                    with self.assertRaisesRegex(ValueError, "Remove .*added.json before using --retire-capture added"):
+                        refresh(retire_captures=("added",))
+                    self.assertEqual(output_files(), before_failure)
                     saved.unlink()
 
-                    retired = refresh()
+                    before_failure = output_files()
+                    with self.assertRaisesRegex(ValueError, "Missing model capture .*added.json.*--retire-capture added"):
+                        refresh()
+                    self.assertEqual(output_files(), before_failure)
+
+                    retired = refresh(retire_captures=("added",))
                     self.assertNotIn(saved_source, retired["sources"])
                     self.assertEqual("added" in retired["models"], primary_supplies_slug)
                     self.assertEqual("added" in retired["catalog"], primary_supplies_slug)
@@ -282,6 +301,35 @@ class PromptBundle(unittest.TestCase):
                         self.assertEqual(retired["catalog"]["added"], preferred["catalog"]["added"])
                     self.assertFalse((output / "assets" / (instructions + ".md")).exists())
                     self.assertFalse((output / "upstream" / (upstream + ".md")).exists())
+
+    def test_cli_retirement_only_acknowledges_named_captures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            catalog, supporting, modes = import_inputs(root, [{"slug": "gpt-5.5"}])
+            output = root / "output"
+            captures = output / "model-captures"
+            captures.mkdir(parents=True)
+            for slug in ("first", "second"):
+                (captures / f"{slug}.json").write_text(json.dumps({"models": [{"slug": slug}]}), encoding="utf-8")
+            importer.import_bundle(catalog, supporting, modes, output)
+            manifest = output / "manifest.json"
+            before = manifest.read_bytes()
+            for slug in ("first", "second"):
+                (captures / f"{slug}.json").unlink()
+
+            command = [sys.executable, str(ROOT / "scripts/import-prompts.py"), "--catalog", str(catalog),
+                       "--supporting", str(supporting), "--modes", str(modes), "--output", str(output),
+                       "--retire-capture", "first"]
+            failure = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(failure.returncode, 2, failure.stderr)
+            self.assertIn("--retire-capture second", failure.stderr)
+            self.assertEqual(manifest.read_bytes(), before)
+            command += ["--retire-capture", "second"]
+            subprocess.run(command, check=True, capture_output=True)
+            self.assertEqual(set(json.loads(manifest.read_bytes())["models"]), {"gpt-5.5"})
+            after = manifest.read_bytes()
+            subprocess.run(command, check=True, capture_output=True)
+            self.assertEqual(manifest.read_bytes(), after)
 
     def test_full_import_rebuilds_an_unusable_manifest_from_inputs(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -298,7 +346,7 @@ class PromptBundle(unittest.TestCase):
             self.assertIn("added", json.loads(expected)["models"])
 
             conflicted = b'<<<<<<< HEAD\n{"version": 1}\n=======\n{"version": 2}\n>>>>>>> other\n'
-            for data in (conflicted, b'{"version": 1}'):
+            for data in (conflicted, b'{"version": 1}', b'{"sources": []}', b'\xff'):
                 with self.subTest(manifest=data):
                     manifest.write_bytes(data)
                     importer.import_bundle(catalog, supporting, modes, output)
