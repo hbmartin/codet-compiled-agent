@@ -29,10 +29,18 @@ The importer saves those fields in `prompts/model-captures/<slug>.json` and reco
 file's hash. With `--output`, the capture is saved under that output directory instead.
 Commit the capture with its generated assets and manifest.
 
-Full imports reload the saved captures. If the primary catalog supplies a slug, its record
-is used and the saved capture stays available for a later refresh. If a previous append
-predates saved captures and the primary catalog lacks its slug, restore a single-model JSON
-capture under `model-captures/<slug>.json` in the output directory before refreshing.
+Full imports rebuild the manifest from the catalog, templates, and saved capture files.
+To resolve a conflict in the generated manifest, resolve any conflicts in those inputs
+and rerun the full import. Append mode requires a valid existing manifest.
+
+If the primary catalog supplies a slug, its record takes precedence. To retire a saved
+capture, delete its file and rerun the full import. The model remains in the bundle if the
+primary catalog still supplies it.
+
+Before refreshing a bundle that predates saved captures, restore any legacy appended
+models you want to keep as single-model JSON files under `model-captures/<slug>.json` in
+the output directory. A full import only includes models supplied by the catalog or a
+saved capture file.
 
 `prompts/upstream` retains deduplicated original UTF-8 text. `prompts/assets` contains adapted
 text. The manifest records full source hashes, JSON pointers, original/adapted content hashes,

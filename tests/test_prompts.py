@@ -13,6 +13,20 @@ importer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(importer)
 
 
+def import_inputs(root, models):
+    catalog = root / "models.json"
+    catalog.write_text(json.dumps({"models": models}, ensure_ascii=False), encoding="utf-8")
+    supporting = root / "supporting"
+    modes = root / "modes"
+    for path in (supporting / "templates/compact/prompt.md", supporting / "templates/compact/summary_prefix.md",
+                 supporting / "templates/permissions/approval_policy/on_request.md",
+                 supporting / "templates/permissions/approval_policy/never.md",
+                 modes / "templates/default.md", modes / "templates/plan.md"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(path.name + " 雪 ’ — …\n", encoding="utf-8")
+    return catalog, supporting, modes
+
+
 class PromptBundle(unittest.TestCase):
     def test_cmake_embeds_literal_bytes_and_keeps_unchanged_header(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -157,18 +171,11 @@ class PromptBundle(unittest.TestCase):
     def test_import_preserves_null_empty_and_records_full_source_hash(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            catalog = root / "models.json"
-            catalog.write_text(json.dumps({"models": [
+            catalog, supporting, modes = import_inputs(root, [
                 {"slug": "gpt-5.5", "model_messages": {"instructions_template": "You are Codex, 雪 ’ — …."}},
                 {"slug": "missing"},
-                {"slug": "empty", "model_messages": {"instructions_template": "", "collaboration_modes": {"plan": ""}}}]}, ensure_ascii=False), encoding="utf-8", newline="\n")
-            supporting = root / "supporting"
-            modes = root / "modes"
-            for path in (supporting / "templates/compact/prompt.md", supporting / "templates/compact/summary_prefix.md",
-                         supporting / "templates/permissions/approval_policy/on_request.md", supporting / "templates/permissions/approval_policy/never.md",
-                         modes / "templates/default.md", modes / "templates/plan.md"):
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(path.name + " 雪 ’ — …\n", encoding="utf-8", newline="\n")
+                {"slug": "empty", "model_messages": {"instructions_template": "", "collaboration_modes": {"plan": ""}}},
+            ])
             output = root / "output"
             importer.import_bundle(catalog, supporting, modes, output)
             manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
@@ -247,27 +254,57 @@ class PromptBundle(unittest.TestCase):
             self.assertEqual(output_files(), expected_files)
 
             for data, error in (
-                (None, "Missing model capture .*added.json"),
                 (b"invalid json", "Invalid model capture .*added.json"),
                 (b'{"models":[{"slug":"different"}]}', "filename must match slug different"),
                 (b'{"models":[{"slug":"added","model_messages":{"instructions_template":42}}]}',
                  "Expected a string or null for instructions_template"),
             ):
                 with self.subTest(error=error):
-                    if data is None:
-                        saved.unlink()
-                    else:
-                        saved.write_bytes(data)
+                    saved.write_bytes(data)
                     before_failure = output_files()
                     with self.assertRaisesRegex(ValueError, error):
                         refresh()
                     self.assertEqual(output_files(), before_failure)
 
-            saved.unlink()
-            catalog.write_text(json.dumps(primary), encoding="utf-8")
-            self.assertEqual(refresh()["sources"][saved_source], saved_hash)
-            catalog.write_bytes(primary_bytes)
-            before_failure = output_files()
-            with self.assertRaisesRegex(ValueError, "Missing model capture .*added.json"):
-                refresh()
-            self.assertEqual(output_files(), before_failure)
+            for primary_supplies_slug in (False, True):
+                with self.subTest(primary_supplies_slug=primary_supplies_slug):
+                    catalog.write_bytes(json.dumps(primary).encode("utf-8") if primary_supplies_slug else primary_bytes)
+                    saved.write_bytes(saved_data)
+                    self.assertEqual(refresh()["sources"][saved_source], saved_hash)
+                    saved.unlink()
+
+                    retired = refresh()
+                    self.assertNotIn(saved_source, retired["sources"])
+                    self.assertEqual("added" in retired["models"], primary_supplies_slug)
+                    self.assertEqual("added" in retired["catalog"], primary_supplies_slug)
+                    if primary_supplies_slug:
+                        self.assertEqual(retired["models"]["added"]["instructions"], preferred_instructions)
+                        self.assertEqual(retired["catalog"]["added"], preferred["catalog"]["added"])
+                    self.assertFalse((output / "assets" / (instructions + ".md")).exists())
+                    self.assertFalse((output / "upstream" / (upstream + ".md")).exists())
+
+    def test_full_import_rebuilds_an_unusable_manifest_from_inputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            catalog, supporting, modes = import_inputs(root, [{"slug": "gpt-5.5"}])
+            output = root / "output"
+            manifest = output / "manifest.json"
+            saved = output / "model-captures/added.json"
+            saved.parent.mkdir(parents=True)
+            saved.write_text('{"models":[{"slug":"added","model_messages":{"instructions_template":"Added."}}]}',
+                             encoding="utf-8")
+            importer.import_bundle(catalog, supporting, modes, output)
+            expected = manifest.read_bytes()
+            self.assertIn("added", json.loads(expected)["models"])
+
+            conflicted = b'<<<<<<< HEAD\n{"version": 1}\n=======\n{"version": 2}\n>>>>>>> other\n'
+            for data in (conflicted, b'{"version": 1}'):
+                with self.subTest(manifest=data):
+                    manifest.write_bytes(data)
+                    importer.import_bundle(catalog, supporting, modes, output)
+                    self.assertEqual(manifest.read_bytes(), expected)
+
+            manifest.write_bytes(conflicted)
+            with self.assertRaises(json.JSONDecodeError):
+                importer.import_bundle(saved, None, None, output, append_model=True)
+            self.assertEqual(manifest.read_bytes(), conflicted)
