@@ -226,7 +226,32 @@ def saved_captures(destination, primary_slugs):
     return captures
 
 
-def check_missing_captures(manifest_path, captures, retire_captures):
+def managed_prompt_files(directory):
+    return (path for path in directory.glob("*.md") if re.fullmatch(r"[0-9a-f]{64}", path.stem))
+
+
+def previous_capture_sources(manifest_path, rebuild_manifest):
+    try:
+        previous = json.loads(manifest_path.read_bytes())
+    except FileNotFoundError:
+        if not any(any(managed_prompt_files(manifest_path.parent / name)) for name in ("assets", "upstream")):
+            return {}
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        pass
+    else:
+        sources = previous.get("sources") if isinstance(previous, dict) else None
+        if isinstance(sources, dict) and sources:
+            return sources
+    if not rebuild_manifest:
+        raise ValueError(
+            f"Cannot verify existing capture sources from {manifest_path}. "
+            "Restore a usable manifest or rerun with --rebuild-manifest to rebuild from available inputs "
+            "and preserve orphaned prompt files."
+        )
+    return {}
+
+
+def check_missing_captures(manifest_path, sources, captures, retire_captures):
     retired = set()
     for slug in retire_captures:
         if not re.fullmatch(MODEL_SLUG, slug):
@@ -236,13 +261,6 @@ def check_missing_captures(manifest_path, captures, retire_captures):
             raise ValueError(f"Remove {manifest_path.parent / source} before using --retire-capture {slug}")
         retired.add(source)
 
-    try:
-        previous = json.loads(manifest_path.read_bytes())
-    except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):
-        return
-    sources = previous.get("sources") if isinstance(previous, dict) else None
-    if not isinstance(sources, dict):
-        return
     for source in sorted(sources.keys() - captures.keys() - retired):
         match = CAPTURE_SOURCE.fullmatch(source)
         if match:
@@ -252,11 +270,14 @@ def check_missing_captures(manifest_path, captures, retire_captures):
             )
 
 
-def import_bundle(catalog, supporting, modes, destination, *, append_model=False, retire_captures=()):
+def import_bundle(catalog, supporting, modes, destination, *, append_model=False, retire_captures=(),
+                  rebuild_manifest=False):
     catalog_bytes = catalog.read_bytes()
     manifest_path = destination / "manifest.json"
     files = {}
     if append_model:
+        if rebuild_manifest:
+            raise ValueError("--rebuild-manifest requires a full import")
         if retire_captures:
             raise ValueError("--retire-capture requires a full import")
         model = capture_model(catalog_bytes, catalog)
@@ -274,7 +295,8 @@ def import_bundle(catalog, supporting, modes, destination, *, append_model=False
         models = json.loads(catalog_bytes)["models"]
         primary_slugs = {model_slug(model) for model in models}
         captures = saved_captures(destination, primary_slugs)
-        check_missing_captures(manifest_path, captures, retire_captures)
+        sources = previous_capture_sources(manifest_path, rebuild_manifest)
+        check_missing_captures(manifest_path, sources, captures, retire_captures)
         catalogs = {"models-manager/models.json": (hashlib.sha256(catalog_bytes).hexdigest(), models),
                     **captures}
         manifest = dict(version=1, sources={}, assets={}, models={}, bundled={}, catalog={})
@@ -332,13 +354,13 @@ def import_bundle(catalog, supporting, modes, destination, *, append_model=False
     for path, content in files.items():
         path.parent.mkdir(parents=True, exist_ok=True)
         write_utf8(path, content)
-    if append_model:
+    if append_model or rebuild_manifest:
         return
     retained = {"assets": set(manifest["assets"]), "upstream": {
         o["upstream_sha256"] for a in manifest["assets"].values() for o in a["origins"]}}
     for directory, keys in retained.items():
-        for path in (destination / directory).glob("*.md"):
-            if re.fullmatch(r"[0-9a-f]{64}", path.stem) and path.stem not in keys:
+        for path in managed_prompt_files(destination / directory):
+            if path.stem not in keys:
                 path.unlink()
 
 
@@ -350,12 +372,15 @@ if __name__ == "__main__":
     parser.add_argument("--append-model", action="store_true")
     parser.add_argument("--retire-capture", metavar="SLUG", action="append", default=[],
                         help="Acknowledge an intentionally removed model capture during a full import. Repeat for each slug.")
+    parser.add_argument("--rebuild-manifest", action="store_true",
+                        help="Recover an existing bundle from available inputs and preserve orphaned prompt files.")
     parser.add_argument("--output", type=Path, default=ROOT / "prompts")
     args = parser.parse_args()
     if not args.append_model and (args.supporting is None or args.modes is None):
         parser.error("--supporting and --modes are required for a full import")
     try:
         import_bundle(args.catalog, args.supporting, args.modes, args.output,
-                      append_model=args.append_model, retire_captures=args.retire_capture)
+                      append_model=args.append_model, retire_captures=args.retire_capture,
+                      rebuild_manifest=args.rebuild_manifest)
     except ValueError as error:
         parser.error(str(error))

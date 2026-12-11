@@ -30,11 +30,16 @@ file's hash. With `--output`, the capture is saved under that output directory i
 Commit the capture with its generated assets and manifest.
 
 Full imports rebuild the manifest from the catalog, templates, and saved capture files.
-If the previous manifest has a readable `sources` map, the importer checks that every
-listed capture still exists before changing the bundle. To resolve a conflict in the
-generated manifest, resolve any conflicts in the inputs and rerun the full import.
-The importer can rebuild when the previous manifest's sources cannot be read.
-Append mode requires a valid existing manifest.
+The importer uses the previous manifest's source records to check that every listed
+capture still exists before changing the bundle. If an existing manifest is conflicted
+or unusable, or if it is missing and generated prompt files are present, resolve any
+conflicts in the inputs and rerun the full import with `--rebuild-manifest`.
+
+Recovery imports only the available catalog, templates, and captures. It preserves
+unreferenced files in `prompts/assets` and `prompts/upstream` so you can recover missing
+captures before a later regular full import prunes those files. First-time imports work
+with an empty destination or one containing only capture inputs. Append mode requires a
+valid existing manifest.
 
 If the primary catalog supplies a slug, its record takes precedence. To retire a saved
 capture, delete its file and rerun the full import with `--retire-capture <slug>`.

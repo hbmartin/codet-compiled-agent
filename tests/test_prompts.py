@@ -331,7 +331,7 @@ class PromptBundle(unittest.TestCase):
             subprocess.run(command, check=True, capture_output=True)
             self.assertEqual(manifest.read_bytes(), after)
 
-    def test_full_import_rebuilds_an_unusable_manifest_from_inputs(self):
+    def test_full_import_requires_explicit_recovery_for_an_unusable_manifest(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             catalog, supporting, modes = import_inputs(root, [{"slug": "gpt-5.5"}])
@@ -346,13 +346,67 @@ class PromptBundle(unittest.TestCase):
             self.assertIn("added", json.loads(expected)["models"])
 
             conflicted = b'<<<<<<< HEAD\n{"version": 1}\n=======\n{"version": 2}\n>>>>>>> other\n'
-            for data in (conflicted, b'{"version": 1}', b'{"sources": []}', b'\xff'):
+            for data in (None, conflicted, b'{"version": 1}', b'{"sources": []}', b'{"sources": {}}', b'\xff'):
                 with self.subTest(manifest=data):
-                    manifest.write_bytes(data)
-                    importer.import_bundle(catalog, supporting, modes, output)
+                    if data is None:
+                        manifest.unlink()
+                    else:
+                        manifest.write_bytes(data)
+                    before = {p: p.read_bytes() for p in output.rglob("*") if p.is_file()}
+                    with self.assertRaisesRegex(ValueError, r"Cannot verify .*manifest\.json.*--rebuild-manifest"):
+                        importer.import_bundle(catalog, supporting, modes, output)
+                    self.assertEqual({p: p.read_bytes() for p in output.rglob("*") if p.is_file()}, before)
+                    importer.import_bundle(catalog, supporting, modes, output, rebuild_manifest=True)
                     self.assertEqual(manifest.read_bytes(), expected)
 
             manifest.write_bytes(conflicted)
             with self.assertRaises(json.JSONDecodeError):
                 importer.import_bundle(saved, None, None, output, append_model=True)
+            with self.assertRaisesRegex(ValueError, "--rebuild-manifest requires a full import"):
+                importer.import_bundle(saved, None, None, output, append_model=True, rebuild_manifest=True)
             self.assertEqual(manifest.read_bytes(), conflicted)
+
+    def test_cli_recovery_preserves_orphaned_prompt_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            catalog, supporting, modes = import_inputs(root, [{"slug": "gpt-5.5"}])
+            output = root / "output"
+            saved = output / "model-captures/added.json"
+            saved.parent.mkdir(parents=True)
+            original = "You are Codex, fixture.\nAdded instructions.\n"
+            captured = {"slug": "added", "model_messages": {"instructions_template": original}}
+            saved.write_text(json.dumps({"models": [captured]}), encoding="utf-8")
+            importer.import_bundle(catalog, supporting, modes, output)
+            manifest = output / "manifest.json"
+            previous = manifest.read_bytes()
+            adapted = json.loads(previous)["models"]["added"]["instructions"]
+            orphans = (output / "assets" / f"{adapted}.md",
+                       output / "upstream" / f"{importer.digest(original)}.md")
+            original_bytes = [path.read_bytes() for path in orphans]
+            saved.unlink()
+            command = [sys.executable, str(ROOT / "scripts/import-prompts.py"), "--catalog", str(catalog),
+                       "--supporting", str(supporting), "--modes", str(modes), "--output", str(output)]
+            recovery = [*command, "--rebuild-manifest"]
+            guarded = subprocess.run(recovery, capture_output=True, text=True)
+            self.assertEqual(guarded.returncode, 2, guarded.stderr)
+            self.assertIn("--retire-capture added", guarded.stderr)
+            self.assertEqual(manifest.read_bytes(), previous)
+
+            conflicted = b"<<<<<<< HEAD\n" + previous + b"=======\n{}\n>>>>>>> other\n"
+            manifest.write_bytes(conflicted)
+            blocked = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(blocked.returncode, 2, blocked.stderr)
+            self.assertIn("--rebuild-manifest", blocked.stderr)
+            self.assertEqual(manifest.read_bytes(), conflicted)
+            self.assertEqual([path.read_bytes() for path in orphans], original_bytes)
+
+            for _ in range(2):
+                subprocess.run(recovery, check=True, capture_output=True)
+                recovered = json.loads(manifest.read_bytes())
+                self.assertNotIn("added", recovered["models"])
+                self.assertNotIn("added", recovered["catalog"])
+                self.assertNotIn("model-captures/added.json", recovered["sources"])
+                self.assertEqual([path.read_bytes() for path in orphans], original_bytes)
+
+            subprocess.run(command, check=True, capture_output=True)
+            self.assertTrue(all(not path.exists() for path in orphans))
