@@ -9,6 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_SLUG = r"[a-zA-Z0-9._-]+"
+CAPTURE_SOURCE = re.compile(rf"model-captures/({MODEL_SLUG})\.json")
 MODE_NAMES = ("default", "plan")
 APPROVAL_POLICIES = ("on_request", "never")
 GPT_62_SOL_DEFAULT = "fe48388213363ce4658ab312cf36b2d32bac04b4fb285124dc694553910751d0"
@@ -225,11 +226,39 @@ def saved_captures(destination, primary_slugs):
     return captures
 
 
-def import_bundle(catalog, supporting, modes, destination, *, append_model=False):
+def check_missing_captures(manifest_path, captures, retire_captures):
+    retired = set()
+    for slug in retire_captures:
+        if not re.fullmatch(MODEL_SLUG, slug):
+            raise ValueError(f"Invalid capture slug {slug!r}")
+        source = f"model-captures/{slug}.json"
+        if source in captures:
+            raise ValueError(f"Remove {manifest_path.parent / source} before using --retire-capture {slug}")
+        retired.add(source)
+
+    try:
+        previous = json.loads(manifest_path.read_bytes())
+    except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):
+        return
+    sources = previous.get("sources") if isinstance(previous, dict) else None
+    if not isinstance(sources, dict):
+        return
+    for source in sorted(sources.keys() - captures.keys() - retired):
+        match = CAPTURE_SOURCE.fullmatch(source)
+        if match:
+            raise ValueError(
+                f"Missing model capture {manifest_path.parent / source}. "
+                f"Restore the file or rerun with --retire-capture {match[1]}."
+            )
+
+
+def import_bundle(catalog, supporting, modes, destination, *, append_model=False, retire_captures=()):
     catalog_bytes = catalog.read_bytes()
     manifest_path = destination / "manifest.json"
     files = {}
     if append_model:
+        if retire_captures:
+            raise ValueError("--retire-capture requires a full import")
         model = capture_model(catalog_bytes, catalog)
         slug = model["slug"]
         if not manifest_path.is_file():
@@ -244,8 +273,10 @@ def import_bundle(catalog, supporting, modes, destination, *, append_model=False
     else:
         models = json.loads(catalog_bytes)["models"]
         primary_slugs = {model_slug(model) for model in models}
+        captures = saved_captures(destination, primary_slugs)
+        check_missing_captures(manifest_path, captures, retire_captures)
         catalogs = {"models-manager/models.json": (hashlib.sha256(catalog_bytes).hexdigest(), models),
-                    **saved_captures(destination, primary_slugs)}
+                    **captures}
         manifest = dict(version=1, sources={}, assets={}, models={}, bundled={}, catalog={})
 
     def asset(text, family, source):
@@ -317,9 +348,14 @@ if __name__ == "__main__":
     parser.add_argument("--supporting", type=Path)
     parser.add_argument("--modes", type=Path)
     parser.add_argument("--append-model", action="store_true")
+    parser.add_argument("--retire-capture", metavar="SLUG", action="append", default=[],
+                        help="Acknowledge an intentionally removed model capture during a full import. Repeat for each slug.")
     parser.add_argument("--output", type=Path, default=ROOT / "prompts")
     args = parser.parse_args()
     if not args.append_model and (args.supporting is None or args.modes is None):
         parser.error("--supporting and --modes are required for a full import")
-    import_bundle(args.catalog, args.supporting, args.modes, args.output,
-                  append_model=args.append_model)
+    try:
+        import_bundle(args.catalog, args.supporting, args.modes, args.output,
+                      append_model=args.append_model, retire_captures=args.retire_capture)
+    except ValueError as error:
+        parser.error(str(error))

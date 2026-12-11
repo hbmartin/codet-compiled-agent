@@ -30,12 +30,16 @@ file's hash. With `--output`, the capture is saved under that output directory i
 Commit the capture with its generated assets and manifest.
 
 Full imports rebuild the manifest from the catalog, templates, and saved capture files.
-To resolve a conflict in the generated manifest, resolve any conflicts in those inputs
-and rerun the full import. Append mode requires a valid existing manifest.
+If the previous manifest has a readable `sources` map, the importer checks that every
+listed capture still exists before changing the bundle. To resolve a conflict in the
+generated manifest, resolve any conflicts in the inputs and rerun the full import.
+The importer can rebuild when the previous manifest's sources cannot be read.
+Append mode requires a valid existing manifest.
 
 If the primary catalog supplies a slug, its record takes precedence. To retire a saved
-capture, delete its file and rerun the full import. The model remains in the bundle if the
-primary catalog still supplies it.
+capture, delete its file and rerun the full import with `--retire-capture <slug>`.
+Repeat the option for each capture you are retiring. The importer drops the removed
+capture's provenance and keeps the primary catalog entry if it supplies the slug.
 
 Before refreshing a bundle that predates saved captures, restore any legacy appended
 models you want to keep as single-model JSON files under `model-captures/<slug>.json` in
