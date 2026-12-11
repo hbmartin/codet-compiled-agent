@@ -9,7 +9,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_SLUG = r"[a-zA-Z0-9._-]+"
-CAPTURE_SOURCE = re.compile(rf"model-captures/({MODEL_SLUG})\.json")
 MODE_NAMES = ("default", "plan")
 APPROVAL_POLICIES = ("on_request", "never")
 GPT_62_SOL_DEFAULT = "fe48388213363ce4658ab312cf36b2d32bac04b4fb285124dc694553910751d0"
@@ -213,7 +212,7 @@ def capture_model(data, path):
         raise ValueError(f"Invalid model capture {path}: {error}") from error
 
 
-def saved_captures(destination, primary_slugs, prior_sources):
+def saved_captures(destination, primary_slugs):
     captures = {}
     for path in sorted((destination / "model-captures").glob("*.json")):
         source = path.relative_to(destination).as_posix()
@@ -223,27 +222,19 @@ def saved_captures(destination, primary_slugs, prior_sources):
         if path.stem != slug:
             raise ValueError(f"Invalid model capture {path}: filename must match slug {slug}")
         captures[source] = (hashlib.sha256(data).hexdigest(), [] if slug in primary_slugs else [model])
-    for source in sorted(prior_sources.keys() - captures.keys()):
-        match = CAPTURE_SOURCE.fullmatch(source)
-        if not match:
-            continue
-        if match[1] not in primary_slugs:
-            raise ValueError(f"Missing model capture {destination / source}; restore it before refreshing the catalog")
-        captures[source] = (prior_sources[source], [])
     return captures
 
 
 def import_bundle(catalog, supporting, modes, destination, *, append_model=False):
     catalog_bytes = catalog.read_bytes()
     manifest_path = destination / "manifest.json"
-    previous = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else None
     files = {}
     if append_model:
         model = capture_model(catalog_bytes, catalog)
         slug = model["slug"]
-        if previous is None:
+        if not manifest_path.is_file():
             raise ValueError(f"Append requires an existing manifest at {manifest_path}")
-        manifest = previous
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         if slug in manifest["models"] or slug in manifest["catalog"]:
             raise ValueError("Model is already bundled: " + slug)
         source = f"model-captures/{slug}.json"
@@ -253,9 +244,8 @@ def import_bundle(catalog, supporting, modes, destination, *, append_model=False
     else:
         models = json.loads(catalog_bytes)["models"]
         primary_slugs = {model_slug(model) for model in models}
-        prior_sources = previous["sources"] if previous else {}
         catalogs = {"models-manager/models.json": (hashlib.sha256(catalog_bytes).hexdigest(), models),
-                    **saved_captures(destination, primary_slugs, prior_sources)}
+                    **saved_captures(destination, primary_slugs)}
         manifest = dict(version=1, sources={}, assets={}, models={}, bundled={}, catalog={})
 
     def asset(text, family, source):
