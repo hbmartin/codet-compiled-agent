@@ -4,6 +4,8 @@ import argparse
 import hashlib
 import json
 import re
+import shutil
+import sys
 import tempfile
 from pathlib import Path
 
@@ -230,25 +232,27 @@ def managed_prompt_files(directory):
     return (path for path in directory.glob("*.md") if re.fullmatch(r"[0-9a-f]{64}", path.stem))
 
 
-def previous_capture_sources(manifest_path, rebuild_manifest):
+def read_previous_manifest(manifest_path, rebuild_manifest):
+    contents = None
     try:
-        previous = json.loads(manifest_path.read_bytes())
+        contents = manifest_path.read_bytes()
+        previous = json.loads(contents)
     except FileNotFoundError:
         if not any(any(managed_prompt_files(manifest_path.parent / name)) for name in ("assets", "upstream")):
-            return {}
+            return None, {}
     except (UnicodeDecodeError, json.JSONDecodeError):
         pass
     else:
         sources = previous.get("sources") if isinstance(previous, dict) else None
         if isinstance(sources, dict) and sources:
-            return sources
+            return contents, sources
     if not rebuild_manifest:
         raise ValueError(
             f"Cannot verify existing capture sources from {manifest_path}. "
             "Restore a usable manifest or rerun with --rebuild-manifest to rebuild from available inputs "
             "and preserve orphaned prompt files."
         )
-    return {}
+    return contents, {}
 
 
 def check_missing_captures(manifest_path, sources, captures, retire_captures):
@@ -261,13 +265,46 @@ def check_missing_captures(manifest_path, sources, captures, retire_captures):
             raise ValueError(f"Remove {manifest_path.parent / source} before using --retire-capture {slug}")
         retired.add(source)
 
-    for source in sorted(sources.keys() - captures.keys() - retired):
+    missing_slugs = []
+    for source in sorted(sources.keys() - captures.keys()):
         match = CAPTURE_SOURCE.fullmatch(source)
         if match:
-            raise ValueError(
-                f"Missing model capture {manifest_path.parent / source}. "
-                f"Restore the file or rerun with --retire-capture {match[1]}."
-            )
+            if source not in retired:
+                raise ValueError(
+                    f"Missing model capture {manifest_path.parent / source}. "
+                    f"Restore the file or rerun with --retire-capture {match[1]}."
+                )
+            missing_slugs.append(match[1])
+    return missing_slugs
+
+
+def save_recovery_backup(destination, previous_manifest, orphans, retired_slugs):
+    if previous_manifest is None and not orphans:
+        return
+
+    recovery_dir = destination / ".recovery"
+    recovery_dir.mkdir(parents=True, exist_ok=True)
+    backup = Path(tempfile.mkdtemp(prefix="rebuild-", dir=recovery_dir))
+    saved = []
+    try:
+        if previous_manifest is not None:
+            (backup / "manifest.json").write_bytes(previous_manifest)
+            saved.append(Path("manifest.json"))
+        for path in orphans:
+            relative = path.relative_to(destination)
+            target = backup / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, target)
+            saved.append(relative)
+    except OSError:
+        shutil.rmtree(backup, ignore_errors=True)
+        raise
+
+    print(f"Saved prompt recovery backup in {backup}", file=sys.stderr)
+    for path in saved:
+        print(f"  {path}", file=sys.stderr)
+    if retired_slugs:
+        print(f"Acknowledged capture retirement for {', '.join(retired_slugs)}", file=sys.stderr)
 
 
 def import_bundle(catalog, supporting, modes, destination, *, append_model=False, retire_captures=(),
@@ -295,8 +332,8 @@ def import_bundle(catalog, supporting, modes, destination, *, append_model=False
         models = json.loads(catalog_bytes)["models"]
         primary_slugs = {model_slug(model) for model in models}
         captures = saved_captures(destination, primary_slugs)
-        sources = previous_capture_sources(manifest_path, rebuild_manifest)
-        check_missing_captures(manifest_path, sources, captures, retire_captures)
+        previous_manifest, sources = read_previous_manifest(manifest_path, rebuild_manifest)
+        retired_slugs = check_missing_captures(manifest_path, sources, captures, retire_captures)
         catalogs = {"models-manager/models.json": (hashlib.sha256(catalog_bytes).hexdigest(), models),
                     **captures}
         manifest = dict(version=1, sources={}, assets={}, models={}, bundled={}, catalog={})
@@ -351,17 +388,18 @@ def import_bundle(catalog, supporting, modes, destination, *, append_model=False
             manifest["bundled"][name] = asset(path.read_text(encoding="utf-8"), family, source)
 
     files[manifest_path] = json_text(manifest)
+    if not append_model:
+        orphans = sorted(path for directory in ("assets", "upstream")
+                         for path in managed_prompt_files(destination / directory) if path not in files)
+        if rebuild_manifest:
+            save_recovery_backup(destination, previous_manifest, orphans, retired_slugs)
     for path, content in files.items():
         path.parent.mkdir(parents=True, exist_ok=True)
         write_utf8(path, content)
     if append_model or rebuild_manifest:
         return
-    retained = {"assets": set(manifest["assets"]), "upstream": {
-        o["upstream_sha256"] for a in manifest["assets"].values() for o in a["origins"]}}
-    for directory, keys in retained.items():
-        for path in managed_prompt_files(destination / directory):
-            if path.stem not in keys:
-                path.unlink()
+    for path in orphans:
+        path.unlink()
 
 
 if __name__ == "__main__":
@@ -373,7 +411,7 @@ if __name__ == "__main__":
     parser.add_argument("--retire-capture", metavar="SLUG", action="append", default=[],
                         help="Acknowledge an intentionally removed model capture during a full import. Repeat for each slug.")
     parser.add_argument("--rebuild-manifest", action="store_true",
-                        help="Recover an existing bundle from available inputs and preserve orphaned prompt files.")
+                        help="Recover an existing bundle and back up its prior manifest and orphaned prompt files.")
     parser.add_argument("--output", type=Path, default=ROOT / "prompts")
     args = parser.parse_args()
     if not args.append_model and (args.supporting is None or args.modes is None):
