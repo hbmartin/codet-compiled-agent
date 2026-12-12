@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("import_prompts", ROOT / "scripts/import-prompts.py")
@@ -325,7 +326,8 @@ class PromptBundle(unittest.TestCase):
             self.assertIn("--retire-capture second", failure.stderr)
             self.assertEqual(manifest.read_bytes(), before)
             command += ["--retire-capture", "second"]
-            subprocess.run(command, check=True, capture_output=True)
+            recovery = subprocess.run([*command, "--rebuild-manifest"], check=True, capture_output=True, text=True)
+            self.assertIn("Acknowledged capture retirement for first, second", recovery.stderr)
             self.assertEqual(set(json.loads(manifest.read_bytes())["models"]), {"gpt-5.5"})
             after = manifest.read_bytes()
             subprocess.run(command, check=True, capture_output=True)
@@ -346,6 +348,7 @@ class PromptBundle(unittest.TestCase):
             self.assertIn("added", json.loads(expected)["models"])
 
             conflicted = b'<<<<<<< HEAD\n{"version": 1}\n=======\n{"version": 2}\n>>>>>>> other\n'
+            recovery_dir = output / ".recovery"
             for data in (None, conflicted, b'{"version": 1}', b'{"sources": []}', b'{"sources": {}}', b'\xff'):
                 with self.subTest(manifest=data):
                     if data is None:
@@ -356,8 +359,15 @@ class PromptBundle(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, r"Cannot verify .*manifest\.json.*--rebuild-manifest"):
                         importer.import_bundle(catalog, supporting, modes, output)
                     self.assertEqual({p: p.read_bytes() for p in output.rglob("*") if p.is_file()}, before)
+                    existing_backups = set(recovery_dir.glob("rebuild-*"))
                     importer.import_bundle(catalog, supporting, modes, output, rebuild_manifest=True)
                     self.assertEqual(manifest.read_bytes(), expected)
+                    new_backups = set(recovery_dir.glob("rebuild-*")) - existing_backups
+                    if data is None:
+                        self.assertFalse(new_backups)
+                    else:
+                        backup, = new_backups
+                        self.assertEqual((backup / "manifest.json").read_bytes(), data)
 
             manifest.write_bytes(conflicted)
             with self.assertRaises(json.JSONDecodeError):
@@ -400,13 +410,38 @@ class PromptBundle(unittest.TestCase):
             self.assertEqual(manifest.read_bytes(), conflicted)
             self.assertEqual([path.read_bytes() for path in orphans], original_bytes)
 
-            for _ in range(2):
-                subprocess.run(recovery, check=True, capture_output=True)
+            recovery_dir = output / ".recovery"
+            with patch.object(importer.shutil, "copyfile", side_effect=OSError("Backup failed")):
+                with self.assertRaisesRegex(OSError, "Backup failed"):
+                    importer.import_bundle(catalog, supporting, modes, output, rebuild_manifest=True)
+            self.assertFalse(list(recovery_dir.iterdir()))
+            self.assertEqual(manifest.read_bytes(), conflicted)
+            self.assertEqual([path.read_bytes() for path in orphans], original_bytes)
+
+            backups = {}
+            for missing_manifest in (False, False, True):
+                if missing_manifest:
+                    manifest.unlink()
+                prior_manifest = None if missing_manifest else manifest.read_bytes()
+                completed = subprocess.run(recovery, check=True, capture_output=True, text=True)
+                backup, = set(recovery_dir.iterdir()) - backups.keys()
+                backups[backup] = prior_manifest
+                self.assertIn(str(backup), completed.stderr)
                 recovered = json.loads(manifest.read_bytes())
                 self.assertNotIn("added", recovered["models"])
                 self.assertNotIn("added", recovered["catalog"])
                 self.assertNotIn("model-captures/added.json", recovered["sources"])
                 self.assertEqual([path.read_bytes() for path in orphans], original_bytes)
+                for path in orphans:
+                    self.assertIn(str(path.relative_to(output)), completed.stderr)
 
             subprocess.run(command, check=True, capture_output=True)
             self.assertTrue(all(not path.exists() for path in orphans))
+            for backup, prior_manifest in backups.items():
+                backup_manifest = backup / "manifest.json"
+                if prior_manifest is None:
+                    self.assertFalse(backup_manifest.exists())
+                else:
+                    self.assertEqual(backup_manifest.read_bytes(), prior_manifest)
+                self.assertEqual([(backup / path.relative_to(output)).read_bytes() for path in orphans],
+                                 original_bytes)

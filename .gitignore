@@ -1,6 +1,7 @@
 /build/
 /.deps/
 /build-*/
+/prompts/.recovery/
 __pycache__/
 .DS_Store
 triage_decisions.db

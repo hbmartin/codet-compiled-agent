@@ -35,11 +35,13 @@ capture still exists before changing the bundle. If an existing manifest is conf
 or unusable, or if it is missing and generated prompt files are present, resolve any
 conflicts in the inputs and rerun the full import with `--rebuild-manifest`.
 
-Recovery imports only the available catalog, templates, and captures. It preserves
-unreferenced files in `prompts/assets` and `prompts/upstream` so you can recover missing
-captures before a later regular full import prunes those files. First-time imports work
-with an empty destination or one containing only capture inputs. Append mode requires a
-valid existing manifest.
+Recovery imports the available catalog, templates, and captures. Before replacing the
+manifest, it saves the previous manifest when present and copies unreferenced prompt files
+to a new directory under `.recovery/` in the output directory. It prints the backup location,
+saved paths, and any retirements it can verify from the previous manifest to stderr.
+A later regular import can prune the working prompt files. The backup copies stay
+available for restoring missing captures. First-time imports work with an empty destination
+or one containing only capture inputs. Append mode requires a valid existing manifest.
 
 If the primary catalog supplies a slug, its record takes precedence. To retire a saved
 capture, delete its file and rerun the full import with `--retire-capture <slug>`.
